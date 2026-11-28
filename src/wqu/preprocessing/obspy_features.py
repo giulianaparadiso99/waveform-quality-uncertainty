@@ -21,7 +21,11 @@ with ``good_source: cv``, are copied from its file (``PrecomputedImages``).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+from multiprocessing import get_context
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -30,9 +34,9 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-from wqu.config import CV_GOOD_SOURCE, OBSPY_REPRESENTATION, WINDOW_TIME_AXIS, PreprocessingConfig
+from wqu.config import ARRAY_RENDERING, CV_GOOD_SOURCE, OBSPY_REPRESENTATION, WINDOW_TIME_AXIS, PreprocessingConfig
 from wqu.data.loading import CV_COMPONENTS
-from wqu.preprocessing.obspy_spectrogram import ORIGINAL_SAMPLING_RATE_COLUMN, image_axes, record_image
+from wqu.preprocessing.obspy_spectrogram import ORIGINAL_SAMPLING_RATE_COLUMN, ObspyImage, image_axes, record_image
 from wqu.preprocessing.pipeline import (
     FEATURE_DTYPE,
     FEATURE_INDEX_COLUMN,
@@ -52,9 +56,17 @@ DURATION_COLUMN_FORMAT = "obspy_duration_s_{}"
 HAS_DATA_COLUMN_FORMAT = "obspy_has_data_{}"
 SETTING_ATTRIBUTE_FORMAT = "obspy_{}"
 GOOD_SOURCE_SETTINGS: tuple[str, ...] = ("good_source", "mp_repository_name", "mp_components")
+# Settings of the figure rendering, left out of the attributes with the array rendering (files written before these
+# options existed still match), and settings that do not change the images.
+FIGURE_SETTINGS: tuple[str, ...] = ("rendering", "figure_colormap", "figure_width_px", "figure_height_px", "figure_dpi")
+NON_IMAGE_SETTINGS: tuple[str, ...] = ("workers",)
 MP_SAMPLING_INTERVAL_COLUMN = "trace_dt_s_orig_mp"
 MP_SAMPLING_RATE_COLUMN = "mp_sampling_rate_hz"
 COPY_BLOCK_RECORDS = 2000
+# Start method of the worker processes (spawn: the default on macOS, safe with the threads of h5py and matplotlib).
+WORKER_START_METHOD = "spawn"
+# Records sent to a worker at a time: tasks per worker and batch.
+TASKS_PER_WORKER = 4
 
 
 @dataclass(frozen=True)
@@ -113,13 +125,18 @@ def setting_attributes(preprocessing: PreprocessingConfig) -> dict[str, object]:
 
     Returns:
         Mapping from attribute name to value (image settings, decibel floor, window placement). The
-        settings of the good-record source are left out with ``good_source: cv``, so that the files
-        written before that option existed still match.
+        settings of the good-record source are left out with ``good_source: cv`` and those of the figure
+        with ``rendering: array``, so that the files written before these options existed still match;
+        the number of processes is never stored.
     """
     settings = asdict(preprocessing.obspy_spectrogram)
+    omitted = list(NON_IMAGE_SETTINGS)
     if settings["good_source"] == CV_GOOD_SOURCE:
-        for key in GOOD_SOURCE_SETTINGS:
-            settings.pop(key)
+        omitted.extend(GOOD_SOURCE_SETTINGS)
+    if settings["rendering"] == ARRAY_RENDERING:
+        omitted.extend(FIGURE_SETTINGS)
+    for key in omitted:
+        settings.pop(key)
     attributes: dict[str, object] = {
         SETTING_ATTRIBUTE_FORMAT.format(key): ",".join(value) if isinstance(value, tuple) else value
         for key, value in settings.items()
@@ -280,6 +297,27 @@ def _copy_precomputed(output: h5py.File, records: pd.DataFrame, precomputed: Pre
             output.flush()
 
 
+ImageMapper = Callable[[Callable[..., ObspyImage], list[np.ndarray], list[pd.Series]], Iterator[ObspyImage]]
+
+
+@contextmanager
+def image_mapper(workers: int) -> Iterator[ImageMapper]:
+    """Function computing the images of a batch, in this process or in ``workers`` worker processes.
+
+    Args:
+        workers: Number of processes (1 = no worker process).
+
+    Yields:
+        Function (image function, traces, records) -> iterator over the images, in the order of the records.
+    """
+    if workers == 1:
+        yield lambda function, traces, records: map(function, traces, records)
+        return
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context(WORKER_START_METHOD)) as executor:
+        yield lambda function, traces, records: executor.map(
+            function, traces, records, chunksize=max(1, len(records) // (workers * TASKS_PER_WORKER)))
+
+
 def store_obspy_features(
     records: pd.DataFrame,
     batch_source: Callable[[pd.DataFrame], Iterable[tuple[pd.DataFrame, np.ndarray]]],
@@ -303,6 +341,10 @@ def store_obspy_features(
             computed, or None.
         rate_column: Column with the original sampling rate of the waveforms of the computed records.
 
+    The images are computed in ``preprocessing.obspy_spectrogram.workers`` processes (the figure rendering
+    is slow); they are written in the order of the records, so an interrupted run resumes from the
+    first record not written.
+
     Returns:
         Table of the records with at least one component with data, with ``feature_index``, sampling
         rate, segment durations and data flags; also written as ``records.csv`` next to the file,
@@ -318,11 +360,16 @@ def store_obspy_features(
         if precomputed is not None:
             _copy_precomputed(output, records, precomputed, preprocessing)
         processed = output[PROCESSED_DATASET][()]
-        with tqdm(total=len(records), initial=int(processed.sum()), desc="obspy spectrograms") as progress:
+        image_of = partial(record_image, stored_rate_hz=stored_rate_hz, preprocessing=preprocessing,
+                           tolerance=tolerance, rate_column=rate_column)
+        workers = preprocessing.obspy_spectrogram.workers
+        with tqdm(total=len(records), initial=int(processed.sum()), desc="obspy spectrograms") as progress, \
+                image_mapper(workers) as map_images:
             for batch, traces in batch_source(records[~processed]):
-                for (index, record), trace in zip(batch.iterrows(), traces):
+                results = map_images(image_of, list(traces), [record for _, record in batch.iterrows()])
+                for index in batch.index:
                     try:
-                        result = record_image(trace, record, stored_rate_hz, preprocessing, tolerance, rate_column)
+                        result = next(results)
                     except (ValueError, IndexError, ZeroDivisionError) as error:
                         raise RuntimeError(f"Record {index} could not be processed: {error}") from error
                     row = int(positions[index])

@@ -75,6 +75,16 @@ VALID_OBSPY_NORMALIZATIONS: tuple[str, ...] = (MIN_MAX_NORMALIZATION, NO_IMAGE_N
 NO_GRAYSCALE = "none"
 VIRIDIS_LUMINANCE_GRAYSCALE = "viridis_luminance"
 VALID_OBSPY_GRAYSCALES: tuple[str, ...] = (NO_GRAYSCALE, VIRIDIS_LUMINANCE_GRAYSCALE)
+# array = image computed on the arrays (steps of wqu.preprocessing.obspy_spectrogram); figure = figure drawn by
+# obspy.Trace.spectrogram, axes cropped, converted to grey levels and reduced (wqu.preprocessing.obspy_figure).
+ARRAY_RENDERING = "array"
+FIGURE_RENDERING = "figure"
+VALID_OBSPY_RENDERINGS: tuple[str, ...] = (ARRAY_RENDERING, FIGURE_RENDERING)
+# Defaults of the figure: colour scale of Shalabi et al., default figure size and resolution of matplotlib.
+DEFAULT_FIGURE_COLORMAP = "jet"
+DEFAULT_FIGURE_WIDTH_PX = 640
+DEFAULT_FIGURE_HEIGHT_PX = 480
+DEFAULT_FIGURE_DPI = 100
 # Waveforms of the good records in the obspy_spectrogram images: cv = converted acceleration (ESM25GoodCV, as the bad
 # records; default, also when the configuration does not say); mp = manually processed acceleration (ESM25GoodMP, read
 # from the SeisBench server), to test a classifier that could recognize the processing instead of the quality.
@@ -313,6 +323,16 @@ class ObspySpectrogramConfig:
         good_source: ``cv`` or ``mp`` (see ``VALID_GOOD_SOURCES``).
         mp_repository_name: Dataset folder of ESM25GoodMP on the SeisBench server (used with ``mp``).
         mp_components: Components of ESM25GoodMP used as the three channels (used with ``mp``).
+        rendering: ``array`` (image computed on the arrays) or ``figure`` (figure of ``obspy.Trace.spectrogram``
+            with axes cropped; ``frequency_axis: logarithmic`` gives ``log=True`` and ``amplitude_scale: decibel``
+            gives ``dbscale=True``, while ``min_frequency_hz``, ``max_frequency_hz``, ``normalization`` and
+            ``grayscale`` do not apply: the figure spans the frequencies of the record, its colour scale spans
+            the minimum and maximum, and the grey levels are those of the colour scale).
+        figure_colormap: Matplotlib colour scale of the figure (``figure`` rendering).
+        figure_width_px: Width of the figure in pixels (``figure`` rendering).
+        figure_height_px: Height of the figure in pixels (``figure`` rendering).
+        figure_dpi: Resolution of the figure (``figure`` rendering).
+        workers: Processes computing the images in parallel (does not change the images).
     """
 
     sampling_rate: str
@@ -331,10 +351,30 @@ class ObspySpectrogramConfig:
     good_source: str = CV_GOOD_SOURCE
     mp_repository_name: str | None = None
     mp_components: tuple[str, ...] = ()
+    rendering: str = ARRAY_RENDERING
+    figure_colormap: str = DEFAULT_FIGURE_COLORMAP
+    figure_width_px: int = DEFAULT_FIGURE_WIDTH_PX
+    figure_height_px: int = DEFAULT_FIGURE_HEIGHT_PX
+    figure_dpi: int = DEFAULT_FIGURE_DPI
+    workers: int = 1
 
     @property
     def variant_name(self) -> str:
         """Short name of the options that change the images, used as folder name of the feature file."""
+        if self.rendering == FIGURE_RENDERING:
+            return "_".join(
+                (
+                    f"figure{self.figure_width_px}x{self.figure_height_px}d{self.figure_dpi}",
+                    self.figure_colormap,
+                    self.sampling_rate,
+                    self.time_axis,
+                    self.frequency_axis,
+                    self.amplitude_scale,
+                    f"w{self.window_samples}o{self.overlap:g}p{self.pad_factor}",
+                    f"{self.n_frequencies}x{self.n_times}",
+                    *((f"good{self.good_source}",) if self.good_source != CV_GOOD_SOURCE else ()),
+                )
+            )
         frequency_axis = self.frequency_axis
         if frequency_axis == LOGARITHMIC_FREQUENCY_AXIS:
             frequency_axis += f"{self.min_frequency_hz:g}-{self.max_frequency_hz:g}"
@@ -1185,6 +1225,12 @@ def _build_obspy_spectrogram_config(section: Mapping[str, Any]) -> ObspySpectrog
         good_source=str(section.get("good_source", CV_GOOD_SOURCE)),
         mp_repository_name=section.get("mp_repository_name"),
         mp_components=tuple(str(component) for component in section.get("mp_components", ())),
+        rendering=str(section.get("rendering", ARRAY_RENDERING)),
+        figure_colormap=str(section.get("figure_colormap", DEFAULT_FIGURE_COLORMAP)),
+        figure_width_px=int(section.get("figure_width_px", DEFAULT_FIGURE_WIDTH_PX)),
+        figure_height_px=int(section.get("figure_height_px", DEFAULT_FIGURE_HEIGHT_PX)),
+        figure_dpi=int(section.get("figure_dpi", DEFAULT_FIGURE_DPI)),
+        workers=int(section.get("workers", 1)),
     )
     choices = (
         ("sampling_rate", config.sampling_rate, VALID_OBSPY_SAMPLING_RATES),
@@ -1194,8 +1240,15 @@ def _build_obspy_spectrogram_config(section: Mapping[str, Any]) -> ObspySpectrog
         ("normalization", config.normalization, VALID_OBSPY_NORMALIZATIONS),
         ("grayscale", config.grayscale, VALID_OBSPY_GRAYSCALES),
         ("good_source", config.good_source, VALID_GOOD_SOURCES),
+        ("rendering", config.rendering, VALID_OBSPY_RENDERINGS),
     )
     problems = [f"{name} must be one of {valid}" for name, value, valid in choices if value not in valid]
+    if min(config.figure_width_px, config.figure_height_px, config.figure_dpi) <= 0:
+        problems.append("figure_width_px, figure_height_px and figure_dpi must be positive")
+    if not config.figure_colormap.strip():
+        problems.append("figure_colormap must name a matplotlib colour scale")
+    if config.workers < 1:
+        problems.append("workers must be at least 1")
     if config.good_source == MP_GOOD_SOURCE and (not config.mp_repository_name or not config.mp_components):
         problems.append("good_source: mp needs mp_repository_name and mp_components")
     if config.grayscale != NO_GRAYSCALE and config.normalization != MIN_MAX_NORMALIZATION:

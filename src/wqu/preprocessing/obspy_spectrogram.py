@@ -24,6 +24,9 @@ images of this module follow the same steps on the arrays, without drawing a fig
 A component without recorded data, or too short for two windows, gives a constant image: the grey
 level of the lowest colour (the figure of a constant spectrogram has a single colour), or zeros
 without the grey-level conversion. The 8-bit quantization of the figure is not reproduced.
+
+With ``rendering: figure`` the image of each component is instead drawn by ObsPy itself and cropped
+(``wqu.preprocessing.obspy_figure``); steps 1 and 2 are the same.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from scipy.signal import resample_poly, spectrogram
 
 from wqu.config import (
     DECIBEL_AMPLITUDE,
+    FIGURE_RENDERING,
     LOGARITHMIC_FREQUENCY_AXIS,
     MIN_MAX_NORMALIZATION,
     VIRIDIS_LUMINANCE_GRAYSCALE,
@@ -48,6 +52,7 @@ from wqu.config import (
     PreprocessingConfig,
 )
 from wqu.data.inspection import edge_zero_samples
+from wqu.preprocessing.obspy_figure import figure_component_image, lowest_colour_grey
 from wqu.preprocessing.pipeline import locate_window
 from wqu.preprocessing.windowing import extract_segment
 
@@ -306,6 +311,41 @@ def component_image(
     return resized(values, settings.n_frequencies, settings.n_times)
 
 
+def rendered_component(
+    samples: np.ndarray, rate_hz: float, settings: ObspySpectrogramConfig, floor_power: float
+) -> np.ndarray | None:
+    """Image of one component segment with the configured rendering.
+
+    Args:
+        samples: Segment at ``rate_hz``.
+        rate_hz: Sampling rate of the segment.
+        settings: Image settings.
+        floor_power: Smallest power used in the decibel conversion (``array`` rendering).
+
+    Returns:
+        Array of shape (n_frequencies, n_times), or None if the segment is too short.
+    """
+    if settings.rendering == FIGURE_RENDERING:
+        return figure_component_image(samples, rate_hz, settings)
+    return component_image(samples, rate_hz, settings, floor_power)
+
+
+def empty_component_value(settings: ObspySpectrogramConfig) -> float:
+    """Value of the image of a component without data (the image of a constant spectrogram).
+
+    Args:
+        settings: Image settings.
+
+    Returns:
+        Grey level of the lowest colour of the figure, of the grey-level conversion, or 0 without it.
+    """
+    if settings.rendering == FIGURE_RENDERING:
+        return lowest_colour_grey(settings.figure_colormap)
+    if settings.normalization == MIN_MAX_NORMALIZATION:
+        return float(grey_levels(np.zeros(1), settings.grayscale)[0])
+    return 0.0
+
+
 def component_segments(
     trace: np.ndarray, record: pd.Series, stored_rate_hz: float, preprocessing: PreprocessingConfig, tolerance: float
 ) -> list[np.ndarray]:
@@ -357,8 +397,7 @@ def record_image(
     if settings is None:
         raise ValueError("The configuration has no preprocessing.obspy_spectrogram settings.")
     rate_hz = record_sampling_rate(record, stored_rate_hz, settings.sampling_rate, rate_column)
-    empty_value = (float(grey_levels(np.zeros(1), settings.grayscale)[0])
-                   if settings.normalization == MIN_MAX_NORMALIZATION else 0.0)
+    empty_value = empty_component_value(settings)
     image = np.full((trace.shape[0], settings.n_frequencies, settings.n_times), empty_value, dtype=np.float32)
     durations_s = np.zeros(trace.shape[0])
     has_data = np.zeros(trace.shape[0], dtype=bool)
@@ -366,8 +405,8 @@ def record_image(
         durations_s[component] = len(segment) / stored_rate_hz
         if not np.any(np.abs(segment) > tolerance):
             continue
-        values = component_image(resample_to_rate(segment, stored_rate_hz, rate_hz), rate_hz, settings,
-                                 preprocessing.floor_power)
+        values = rendered_component(resample_to_rate(segment, stored_rate_hz, rate_hz), rate_hz, settings,
+                                    preprocessing.floor_power)
         if values is not None:
             image[component] = values
             has_data[component] = True
@@ -379,7 +418,8 @@ def image_axes(settings: ObspySpectrogramConfig) -> tuple[np.ndarray, np.ndarray
 
     With the linear frequency axis the rows are in fractions of the Nyquist frequency of each record
     (records at different sampling rates share the rows, not the frequencies); with the logarithmic
-    axis they are in Hz. The columns are in fractions of the segment of each component.
+    axis they are in Hz; with the ``figure`` rendering they are fractions of the height of the data area
+    of the figure. The columns are in fractions of the segment of each component.
 
     Args:
         settings: Image settings.
@@ -387,7 +427,7 @@ def image_axes(settings: ObspySpectrogramConfig) -> tuple[np.ndarray, np.ndarray
     Returns:
         Tuple (row centres, column centres), both increasing and positive.
     """
-    if settings.frequency_axis == LOGARITHMIC_FREQUENCY_AXIS:
+    if settings.frequency_axis == LOGARITHMIC_FREQUENCY_AXIS and settings.rendering != FIGURE_RENDERING:
         rows = np.geomspace(settings.min_frequency_hz, settings.max_frequency_hz, settings.n_frequencies)
     else:
         rows = (np.arange(settings.n_frequencies) + 0.5) / settings.n_frequencies

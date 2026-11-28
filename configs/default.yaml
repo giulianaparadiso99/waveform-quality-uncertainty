@@ -310,12 +310,12 @@ preprocessing:
     time_axis: recorded
     # linear = from the first frequency above zero to Nyquist (rows in fractions of the Nyquist frequency of each
     # record); logarithmic = between min_frequency_hz and max_frequency_hz (rows in Hz, the same for every record).
-    frequency_axis: linear
+    frequency_axis: logarithmic
     min_frequency_hz: 0.1
     max_frequency_hz: 40.0
     # decibel = 10 log10 of the power (floor: decibel.floor_power); linear = square root of the power (ObsPy default
     # drawing; the paper reports a logarithmic scale).
-    amplitude_scale: decibel
+    amplitude_scale: linear
     # min_max = each component scaled to [0, 1] by its minimum and maximum (as the colour scale of the figure);
     # none = values kept (absolute decibels).
     normalization: min_max
@@ -331,6 +331,19 @@ preprocessing:
     good_source: cv
     mp_repository_name: esm25goodmp
     mp_components: [acc_mp_u, acc_mp_v, acc_mp_w]
+    # array = image computed on the arrays (steps above); figure = figure drawn by obspy.Trace.spectrogram as in the
+    # preprocessing script of Shalabi et al. (Trace.spectrogram(log=True, cmap='jet')), cropped to the data area inside
+    # the axes frame, converted to grey levels and reduced to n_frequencies x n_times with PIL. With figure,
+    # frequency_axis: logarithmic gives log=True and amplitude_scale: decibel gives dbscale=True (linear = default of
+    # ObsPy, square root of the power); min_frequency_hz, max_frequency_hz, normalization and grayscale do not apply.
+    rendering: figure
+    figure_colormap: jet
+    # Default figure of matplotlib (as in their script): 640 x 480 pixels at 100 dpi.
+    figure_width_px: 640
+    figure_height_px: 480
+    figure_dpi: 100
+    # Processes computing the images in parallel (the figures are slow to draw; does not change the images).
+    workers: 6
 
 # Training/validation split of ESM25 (the test set is made of later ESM records, outside ESM25).
 # Records are grouped by event (columns.event_id) and stratified by label.
