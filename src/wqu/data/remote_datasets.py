@@ -64,13 +64,14 @@ def remote_file_size(url: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> int:
     return int(length)
 
 
-def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S) -> Path:
+def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S, method: str = "GET") -> Path:
     """Download a file, written under a temporary name and renamed when complete.
 
     Args:
         url: File URL.
         path: Destination (its folder is created if needed).
         timeout_s: Timeout of the connection.
+        method: HTTP method (``GET``, or ``POST`` for web services queried that way).
 
     Returns:
         The destination path.
@@ -80,7 +81,9 @@ def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S) ->
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + PARTIAL_SUFFIX)
-    with urllib.request.urlopen(url, timeout=timeout_s) as response, partial.open("wb") as output:
+    # A POST without body still needs one (empty), so that the request carries a content length.
+    request = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method)
+    with urllib.request.urlopen(request, timeout=timeout_s) as response, partial.open("wb") as output:
         total = response.headers.get(CONTENT_LENGTH_HEADER)
         with tqdm(total=int(total) if total else None, unit="B", unit_scale=True, desc=path.name) as progress:
             while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
