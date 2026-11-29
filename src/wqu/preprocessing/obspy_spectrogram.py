@@ -52,13 +52,12 @@ from wqu.config import (
     PreprocessingConfig,
 )
 from wqu.data.inspection import edge_zero_samples
-from wqu.preprocessing.obspy_figure import figure_component_image, lowest_colour_grey
+from wqu.preprocessing.obspy_figure import MIN_WINDOWS, figure_component_image, lowest_colour_grey
 from wqu.preprocessing.pipeline import locate_window
 from wqu.preprocessing.windowing import extract_segment
 
 ORIGINAL_SAMPLING_RATE_COLUMN = "original_sampling_rate_hz"
 RESAMPLING_MAX_DENOMINATOR = 1000
-MIN_WINDOWS = 2
 GRAYSCALE_COLORMAP = "viridis"
 LUMINANCE_WEIGHTS = np.array([0.299, 0.587, 0.114])
 

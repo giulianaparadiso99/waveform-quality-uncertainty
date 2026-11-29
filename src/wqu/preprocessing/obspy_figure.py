@@ -37,6 +37,24 @@ from wqu.config import DECIBEL_AMPLITUDE, LOGARITHMIC_FREQUENCY_AXIS, ObspySpect
 
 GREY_LEVELS = 255
 POINTS_PER_INCH = 72.0
+# ObsPy draws no spectrogram with fewer windows (it raises "Input signal too short").
+MIN_WINDOWS = 2
+
+
+def window_count(n_samples: int, settings: ObspySpectrogramConfig) -> int:
+    """Number of spectrogram windows of a segment, as counted by ObsPy (matplotlib.mlab.specgram).
+
+    Args:
+        n_samples: Samples of the segment.
+        settings: Image settings (window length and overlap).
+
+    Returns:
+        Number of windows (0 if the segment is shorter than one window).
+    """
+    if n_samples < settings.window_samples:
+        return 0
+    step = settings.window_samples - int(settings.window_samples * settings.overlap)
+    return 1 + (n_samples - settings.window_samples) // step
 
 
 def draw_spectrogram_figure(samples: np.ndarray, rate_hz: float, settings: ObspySpectrogramConfig) -> tuple[np.ndarray, Axes]:
@@ -51,7 +69,7 @@ def draw_spectrogram_figure(samples: np.ndarray, rate_hz: float, settings: Obspy
         Tuple (RGBA pixels of the figure, shape (height, width, 4), uint8; axes of the spectrogram).
 
     Raises:
-        ValueError: If the component is shorter than the window (raised by ObsPy).
+        ValueError: If the component has fewer than ``MIN_WINDOWS`` windows (raised by ObsPy).
     """
     figure = Figure(figsize=(settings.figure_width_px / settings.figure_dpi,
                              settings.figure_height_px / settings.figure_dpi), dpi=settings.figure_dpi)
@@ -129,9 +147,9 @@ def figure_component_image(samples: np.ndarray, rate_hz: float, settings: ObspyS
 
     Returns:
         Array of shape (n_frequencies, n_times), grey levels in [0, 1] with the lowest frequency in row 0,
-        or None if the component is shorter than the window (ObsPy draws no figure).
+        or None if the component has fewer than ``MIN_WINDOWS`` windows (ObsPy draws no figure).
     """
-    if len(samples) < settings.window_samples:
+    if window_count(len(samples), settings) < MIN_WINDOWS:
         return None
     rgba, axes = draw_spectrogram_figure(samples, rate_hz, settings)
     rows, columns = data_area(axes, rgba.shape[0])
