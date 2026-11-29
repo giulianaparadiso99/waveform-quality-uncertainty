@@ -24,6 +24,7 @@ settings of their own. The code they call is in the `wqu` package (`src/wqu/`).
 | `10_record_selection` | Network, channel and orientation codes of the records; records kept by `training.record_selection` (selection of Shalabi et al.) after each criterion; metrics of the replication run on the selected validation records | 02d records, validation predictions of the replication run | nothing (tables shown in the notebook) |
 | `11_shalabi_png_export` | Images of 02d written as the PNG files read by the code of Shalabi et al. (one 8-bit grey-level PNG per component, `GoodQuality/GQ_HNE_<index>.png`), to run their training code on our data | 02d feature file | `data/shalabi_png/<image settings>/Pipeline/` |
 | `12_shalabi_flatfile` | ESM flatfile downloaded with the query of the preprocessing script of Shalabi et al. (needs internet): pool of records per class, channel and date, match with ESM25, labels of the records in both | ESM flatfile web service, ESM25 metadata | `data/esm_flatfile/` (flatfile, ESM25 records of the pool) |
+| `13_esm_eventdata_check` | A few records per class downloaded from the ESM event-data service as in the script of Shalabi et al. (needs internet and `pyasdf`), compared with ESM25: rate, duration, samples and images | ESM event-data service, ESM25 traces, 02d images, records of 12 | `data/esm_eventdata/` (downloaded files) |
 
 `02` and `04` are studies and checks: no later notebook needs their outputs, apart from the window and anchor chosen in
 `02`, which are written by hand in the configuration.

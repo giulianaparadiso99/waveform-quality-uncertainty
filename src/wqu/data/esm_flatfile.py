@@ -2,7 +2,10 @@
 
 The preprocessing script of Shalabi et al. downloads the ESM flatfile with the query
 ``starttime=2009-01-01&bad-quality=Y&processing-type=MP`` and labels its rows by processing status:
-``processed`` records are good, ``bad quality record`` records are bad. Their training code then keeps
+``processed`` records are good, ``bad quality record`` records are bad. The present web service no
+longer accepts ``bad-quality``: its equivalent is ``discarded=Y`` (records whose manual processing was
+discarded, with status ``discarded``), and ``quality-class`` (default ``BEST`` only) must list all the
+classes to return every record. Their training code then keeps
 the records with the HNE, HNN and HNZ channels and draws 22,250 records per class at random, without
 a seed. The same query rebuilds the pool they drew from (in the present state of ESM), which is
 matched here with ESM25 by event, network, station, location and channel code.
@@ -17,8 +20,10 @@ import pandas as pd
 
 FLATFILE_SEPARATOR = ";"
 STATUS_COLUMN = "processing_status"
-# Labels of the flatfile rows, as in the script of Shalabi et al. (1 = bad).
-STATUS_LABELS: dict[str, int] = {"processed": 0, "bad quality record": 1}
+# Labels of the flatfile rows (1 = bad): processed records are good; the records whose processing was discarded are bad
+# ("bad quality record" in the flatfile used by Shalabi et al., "discarded" in the present web service).
+STATUS_LABELS: dict[str, int] = {"processed": 0, "bad quality record": 1, "discarded": 1}
+QUALITY_CLASS_COLUMN = "quality_class"
 # Record key: event, network, station, location and channel code, in the flatfile and in ESM25.
 FLATFILE_KEY_COLUMNS: tuple[str, ...] = ("esm_event_id", "network_code", "station_code", "location_code",
                                          "channel_code")
