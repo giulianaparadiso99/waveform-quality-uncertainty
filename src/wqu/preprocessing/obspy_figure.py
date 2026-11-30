@@ -137,6 +137,25 @@ def lowest_colour_grey(colormap: str) -> float:
     return float(grey_image(rgba, 1, 1)[0, 0])
 
 
+def cropped_figure(samples: np.ndarray, rate_hz: float, settings: ObspySpectrogramConfig) -> np.ndarray | None:
+    """Colour pixels of the data area of the ObsPy figure of one component (steps 1 and 2).
+
+    Args:
+        samples: Component samples at ``rate_hz``.
+        rate_hz: Sampling rate.
+        settings: Image settings.
+
+    Returns:
+        RGBA pixels of the data area, shape (height, width, 4), uint8, highest frequency in the top row, or
+        None if the component has fewer than ``MIN_WINDOWS`` windows (ObsPy draws no figure).
+    """
+    if window_count(len(samples), settings) < MIN_WINDOWS:
+        return None
+    rgba, axes = draw_spectrogram_figure(samples, rate_hz, settings)
+    rows, columns = data_area(axes, rgba.shape[0])
+    return rgba[rows, columns]
+
+
 def figure_component_image(samples: np.ndarray, rate_hz: float, settings: ObspySpectrogramConfig) -> np.ndarray | None:
     """Image of one component from its ObsPy figure, axes cropped.
 
@@ -149,8 +168,7 @@ def figure_component_image(samples: np.ndarray, rate_hz: float, settings: ObspyS
         Array of shape (n_frequencies, n_times), grey levels in [0, 1] with the lowest frequency in row 0,
         or None if the component has fewer than ``MIN_WINDOWS`` windows (ObsPy draws no figure).
     """
-    if window_count(len(samples), settings) < MIN_WINDOWS:
+    crop = cropped_figure(samples, rate_hz, settings)
+    if crop is None:
         return None
-    rgba, axes = draw_spectrogram_figure(samples, rate_hz, settings)
-    rows, columns = data_area(axes, rgba.shape[0])
-    return grey_image(rgba[rows, columns], settings.n_frequencies, settings.n_times)[::-1, :]
+    return grey_image(crop, settings.n_frequencies, settings.n_times)[::-1, :]

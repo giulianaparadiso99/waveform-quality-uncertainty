@@ -368,6 +368,53 @@ def component_segments(
     return list(extract_segment(centred, bounds.window_start, bounds.window_stop))
 
 
+@dataclass(frozen=True)
+class TransformedSegments:
+    """Segments of the components of one record at the sampling rate of the images.
+
+    Attributes:
+        segments: Samples of each component at ``sampling_rate_hz``, or None for a component without data.
+        sampling_rate_hz: Sampling rate of the segments.
+        durations_s: Duration of the segment of each component (at the stored rate).
+    """
+
+    segments: list[np.ndarray | None]
+    sampling_rate_hz: float
+    durations_s: np.ndarray
+
+
+def transformed_segments(
+    trace: np.ndarray,
+    record: pd.Series,
+    stored_rate_hz: float,
+    preprocessing: PreprocessingConfig,
+    tolerance: float,
+    rate_column: str = ORIGINAL_SAMPLING_RATE_COLUMN,
+) -> TransformedSegments:
+    """Segments of the three components resampled to the rate of the images (steps 1 and 2).
+
+    Args:
+        trace: Stored trace, shape (components, samples).
+        record: Metadata row of the record.
+        stored_rate_hz: Sampling rate of the stored traces.
+        preprocessing: Preprocessing configuration with the ``obspy_spectrogram`` settings.
+        tolerance: Zero threshold used to find the zero padding.
+        rate_column: Column with the original sampling rate of the waveforms read.
+
+    Returns:
+        TransformedSegments.
+    """
+    settings = preprocessing.obspy_spectrogram
+    rate_hz = record_sampling_rate(record, stored_rate_hz, settings.sampling_rate, rate_column)
+    segments: list[np.ndarray | None] = []
+    durations_s = np.zeros(trace.shape[0])
+    for component, segment in enumerate(component_segments(trace, record, stored_rate_hz, preprocessing, tolerance)):
+        durations_s[component] = len(segment) / stored_rate_hz
+        has_signal = np.any(np.abs(segment) > tolerance)
+        segments.append(resample_to_rate(segment, stored_rate_hz, rate_hz) if has_signal else None)
+    return TransformedSegments(segments=segments, sampling_rate_hz=rate_hz, durations_s=durations_s)
+
+
 def record_image(
     trace: np.ndarray,
     record: pd.Series,
@@ -395,21 +442,19 @@ def record_image(
     settings = preprocessing.obspy_spectrogram
     if settings is None:
         raise ValueError("The configuration has no preprocessing.obspy_spectrogram settings.")
-    rate_hz = record_sampling_rate(record, stored_rate_hz, settings.sampling_rate, rate_column)
-    empty_value = empty_component_value(settings)
-    image = np.full((trace.shape[0], settings.n_frequencies, settings.n_times), empty_value, dtype=np.float32)
-    durations_s = np.zeros(trace.shape[0])
+    transformed = transformed_segments(trace, record, stored_rate_hz, preprocessing, tolerance, rate_column)
+    rate_hz = transformed.sampling_rate_hz
+    image = np.full((trace.shape[0], settings.n_frequencies, settings.n_times), empty_component_value(settings),
+                    dtype=np.float32)
     has_data = np.zeros(trace.shape[0], dtype=bool)
-    for component, segment in enumerate(component_segments(trace, record, stored_rate_hz, preprocessing, tolerance)):
-        durations_s[component] = len(segment) / stored_rate_hz
-        if not np.any(np.abs(segment) > tolerance):
+    for component, samples in enumerate(transformed.segments):
+        if samples is None:
             continue
-        values = rendered_component(resample_to_rate(segment, stored_rate_hz, rate_hz), rate_hz, settings,
-                                    preprocessing.floor_power)
+        values = rendered_component(samples, rate_hz, settings, preprocessing.floor_power)
         if values is not None:
             image[component] = values
             has_data[component] = True
-    return ObspyImage(image=image, sampling_rate_hz=rate_hz, durations_s=durations_s, has_data=has_data)
+    return ObspyImage(image=image, sampling_rate_hz=rate_hz, durations_s=transformed.durations_s, has_data=has_data)
 
 
 def image_axes(settings: ObspySpectrogramConfig) -> tuple[np.ndarray, np.ndarray]:
