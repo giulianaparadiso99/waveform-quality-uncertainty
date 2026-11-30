@@ -42,8 +42,12 @@ from wqu.preprocessing.pipeline import (
     FEATURE_INDEX_COLUMN,
     PROCESSED_DATASET,
     RECORD_KEYS_DATASET,
+    SCAN_BLOCK_RECORDS,
     WINDOW_PLACEMENT_ATTRIBUTE,
+    all_zero_rows,
     feature_records_path,
+    mark_processed,
+    partial_path,
 )
 
 OBSPY_FOLDER = "obspy"
@@ -291,10 +295,7 @@ def _copy_precomputed(output: h5py.File, records: pd.DataFrame, precomputed: Pre
                 values = source[name][source_rows_block]
                 for target, value in zip(target_rows_block, values):
                     output[name][target] = value
-            processed = output[PROCESSED_DATASET][()]
-            processed[target_rows_block] = True
-            output[PROCESSED_DATASET][...] = processed
-            output.flush()
+            mark_processed(output, target_rows_block.tolist())
 
 
 ImageMapper = Callable[[Callable[..., ObspyImage], list[np.ndarray], list[pd.Series]], Iterator[ObspyImage]]
@@ -316,6 +317,36 @@ def image_mapper(workers: int) -> Iterator[ImageMapper]:
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context(WORKER_START_METHOD)) as executor:
         yield lambda function, traces, records: executor.map(
             function, traces, records, chunksize=max(1, len(records) // (workers * TASKS_PER_WORKER)))
+
+
+def _write_image(output: h5py.File, row: int, result: ObspyImage) -> None:
+    """Write the image, sampling rate, durations and data flags of one record (flagged later by ``mark_processed``)."""
+    output[OBSPY_REPRESENTATION][row] = result.image.astype(FEATURE_DTYPE)
+    output[SAMPLING_RATE_DATASET][row] = result.sampling_rate_hz
+    output[DURATION_DATASET][row] = result.durations_s
+    output[HAS_DATA_DATASET][row] = result.has_data
+
+
+def unwritten_obspy_rows(features_path: Path, block_records: int = SCAN_BLOCK_RECORDS) -> np.ndarray:
+    """Rows of a file written by ``store_obspy_features`` whose image was never written.
+
+    The image of a record with at least one component with data is never all zero (the
+    components without data take the grey level of a constant spectrogram, the others an
+    image of the signal), while the records without data are stored as images of zeros. A row
+    of zeros with some component with data is therefore the fill value of a row whose image was
+    lost.
+
+    Args:
+        features_path: Feature file written by ``store_obspy_features``.
+        block_records: Records read at a time.
+
+    Returns:
+        Sorted row indices.
+    """
+    zero_rows = all_zero_rows(features_path, OBSPY_REPRESENTATION, block_records)
+    with h5py.File(features_path, mode="r") as stored:
+        has_data = stored[HAS_DATA_DATASET][()].any(axis=1)
+    return zero_rows[has_data[zero_rows]]
 
 
 def store_obspy_features(
@@ -355,7 +386,7 @@ def store_obspy_features(
             records are not returned by the batch source.
     """
     positions = pd.Series(np.arange(len(records)), index=records.index)
-    temporary_path = output_path.with_suffix(".partial.h5")
+    temporary_path = partial_path(output_path)
     with _open_obspy_file(temporary_path, records, preprocessing) as output:
         if precomputed is not None:
             _copy_precomputed(output, records, precomputed, preprocessing)
@@ -367,19 +398,19 @@ def store_obspy_features(
                 image_mapper(workers) as map_images:
             for batch, traces in batch_source(records[~processed]):
                 results = map_images(image_of, list(traces), [record for _, record in batch.iterrows()])
-                for index in batch.index:
-                    try:
-                        result = next(results)
-                    except (ValueError, IndexError, ZeroDivisionError) as error:
-                        raise RuntimeError(f"Record {index} could not be processed: {error}") from error
-                    row = int(positions[index])
-                    output[OBSPY_REPRESENTATION][row] = result.image.astype(FEATURE_DTYPE)
-                    output[SAMPLING_RATE_DATASET][row] = result.sampling_rate_hz
-                    output[DURATION_DATASET][row] = result.durations_s
-                    output[HAS_DATA_DATASET][row] = result.has_data
-                    output[PROCESSED_DATASET][row] = True
-                    progress.update(1)
-                output.flush()
+                written_rows: list[int] = []
+                try:
+                    for index in batch.index:
+                        try:
+                            result = next(results)
+                        except (ValueError, IndexError, ZeroDivisionError) as error:
+                            raise RuntimeError(f"Record {index} could not be processed: {error}") from error
+                        row = int(positions[index])
+                        _write_image(output, row, result)
+                        written_rows.append(row)
+                        progress.update(1)
+                finally:
+                    mark_processed(output, written_rows)
         if not output[PROCESSED_DATASET][()].all():
             raise RuntimeError("Some records were not returned by the batch source; the file is left unfinished.")
         table = _image_table(output, records)

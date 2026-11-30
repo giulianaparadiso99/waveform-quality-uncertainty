@@ -54,6 +54,9 @@ PROCESSED_DATASET = "processed"
 STATISTICS_GROUP = "record_statistics"
 WINDOW_PLACEMENT_ATTRIBUTE = "window_placement"
 ANCHOR_OFFSET_COLUMN = "anchor_offset_s"
+PARTIAL_SUFFIX = ".partial.h5"
+# Records read at a time when a feature file is scanned for rows never written.
+SCAN_BLOCK_RECORDS = 4096
 
 
 @dataclass(frozen=True)
@@ -354,7 +357,7 @@ def _open_feature_file(
 
 
 def _store_record(output: h5py.File, row: int, processed: ProcessedRecord, config: PreprocessingConfig) -> None:
-    """Write the representations and the window statistics of one record and mark it as processed."""
+    """Write the representations and the window statistics of one record (flagged later by ``mark_processed``)."""
     for name in REPRESENTATIONS:
         output[name][row] = power_to_db(processed.power[name], config.reference_power, config.floor_power).astype(
             FEATURE_DTYPE
@@ -364,7 +367,136 @@ def _store_record(output: h5py.File, row: int, processed: ProcessedRecord, confi
         if key not in statistics:
             statistics.create_dataset(key, data=np.full(len(output[PROCESSED_DATASET]), np.nan))
         statistics[key][row] = value
-    output[PROCESSED_DATASET][row] = True
+
+
+def partial_path(features_path: Path) -> Path:
+    """Temporary name of a feature file while it is written (renamed to ``features_path`` when complete).
+
+    Args:
+        features_path: Final path of the feature file.
+
+    Returns:
+        Path with the ``.partial.h5`` suffix.
+    """
+    return features_path.with_suffix(PARTIAL_SUFFIX)
+
+
+def mark_processed(output: h5py.File, rows: Sequence[int]) -> None:
+    """Flag rows as processed, only after their data are on disk.
+
+    The data of a record are written to chunked datasets, held in the chunk cache of HDF5 until
+    they are flushed, while the flags are a small contiguous dataset written at once. Flushing
+    the data before setting the flags (and flushing again after) ensures that a run stopped
+    abruptly never leaves a row flagged as processed without its data: at worst the rows of the
+    last batch are computed again when the run resumes.
+
+    Args:
+        output: Feature file open for writing, with the ``processed`` dataset.
+        rows: Rows whose data have been written.
+    """
+    if not len(rows):
+        return
+    output.flush()
+    flags = output[PROCESSED_DATASET][()]
+    flags[np.asarray(rows, dtype=int)] = True
+    output[PROCESSED_DATASET][...] = flags
+    output.flush()
+
+
+def all_zero_rows(features_path: Path, dataset_name: str, block_records: int = SCAN_BLOCK_RECORDS) -> np.ndarray:
+    """Rows of a dataset whose values are all exactly zero.
+
+    Args:
+        features_path: Feature file.
+        dataset_name: Dataset of shape (records, ...) to scan.
+        block_records: Records read at a time.
+
+    Returns:
+        Sorted row indices.
+
+    Raises:
+        KeyError: If the file has no dataset ``dataset_name``.
+    """
+    with h5py.File(features_path, mode="r") as stored:
+        if dataset_name not in stored:
+            raise KeyError(f"{features_path} has no dataset '{dataset_name}'.")
+        dataset = stored[dataset_name]
+        found = []
+        for start in range(0, dataset.shape[0], block_records):
+            block = dataset[start:start + block_records].reshape(-1, int(np.prod(dataset.shape[1:])))
+            found.append(start + np.flatnonzero(~block.any(axis=1)))
+    return np.concatenate(found) if found else np.empty(0, dtype=int)
+
+
+def unwritten_feature_rows(features_path: Path, block_records: int = SCAN_BLOCK_RECORDS) -> np.ndarray:
+    """Rows of a feature file written by ``preprocess_and_store`` with a representation never written.
+
+    A written record always has non-zero decibel values, so a row of zeros in any representation is
+    the fill value of a row whose data were lost.
+
+    Args:
+        features_path: Feature file written by ``preprocess_and_store``.
+        block_records: Records read at a time.
+
+    Returns:
+        Sorted row indices.
+    """
+    rows = [all_zero_rows(features_path, name, block_records) for name in REPRESENTATIONS]
+    return np.union1d(*rows)
+
+
+def reopen_feature_file(features_path: Path, rows: np.ndarray) -> Path:
+    """Turn a complete feature file back into an unfinished one, with some rows to compute again.
+
+    The file is renamed to its temporary name and the flags of ``rows`` are cleared, so that the
+    function that wrote it, called again with the same arguments, computes only those rows and
+    renames the file back.
+
+    Args:
+        features_path: Complete feature file.
+        rows: Rows to compute again.
+
+    Returns:
+        Path of the unfinished file.
+
+    Raises:
+        FileNotFoundError: If the feature file does not exist.
+        FileExistsError: If an unfinished file with the same name already exists.
+        IndexError: If some rows are outside the file.
+    """
+    temporary_path = partial_path(features_path)
+    if not features_path.exists():
+        raise FileNotFoundError(f"{features_path} does not exist.")
+    if temporary_path.exists():
+        raise FileExistsError(f"{temporary_path} already exists; finish or delete it first.")
+    with h5py.File(features_path, mode="r+") as stored:
+        flags = stored[PROCESSED_DATASET][()]
+        rows = np.asarray(rows, dtype=int)
+        if len(rows) and (rows.min() < 0 or rows.max() >= len(flags)):
+            raise IndexError(f"Rows outside the {len(flags)} records of {features_path}.")
+        flags[rows] = False
+        stored[PROCESSED_DATASET][...] = flags
+    features_path.replace(temporary_path)
+    return temporary_path
+
+
+def reopen_unwritten_rows(features_path: Path, find_rows: Callable[[Path], np.ndarray]) -> np.ndarray:
+    """Reopen a complete feature file if some of its rows were never written.
+
+    Args:
+        features_path: Feature file (nothing is done if it does not exist).
+        find_rows: Function returning the unwritten rows of the file (``unwritten_feature_rows``
+            or ``wqu.preprocessing.obspy_features.unwritten_obspy_rows``).
+
+    Returns:
+        Rows reopened (empty if the file is missing or complete).
+    """
+    if not features_path.exists():
+        return np.empty(0, dtype=int)
+    rows = find_rows(features_path)
+    if len(rows):
+        reopen_feature_file(features_path, rows)
+    return rows
 
 
 def _statistics_table(output: h5py.File, index: pd.Index) -> pd.DataFrame:
@@ -414,20 +546,25 @@ def preprocess_and_store(
     """
     grid = grid_from_config(config)
     positions = pd.Series(np.arange(len(records)), index=records.index)
-    temporary_path = output_path.with_suffix(".partial.h5")
+    temporary_path = partial_path(output_path)
     with _open_feature_file(temporary_path, records, grid, config) as output:
         processed_flags = output[PROCESSED_DATASET][()]
         remaining = records[~processed_flags]
         with tqdm(total=len(records), initial=int(processed_flags.sum()), desc="preprocessing") as progress:
             for batch, traces in batch_source(remaining):
-                for (index, record), trace in zip(batch.iterrows(), traces):
-                    try:
-                        processed = process_record(trace, record, sampling_rate_hz, config, grid, tolerance)
-                    except (ValueError, IndexError, ZeroDivisionError) as error:
-                        raise RuntimeError(f"Record {index} could not be processed: {error}") from error
-                    _store_record(output, int(positions[index]), processed, config)
-                    progress.update(1)
-                output.flush()
+                written_rows: list[int] = []
+                try:
+                    for (index, record), trace in zip(batch.iterrows(), traces):
+                        try:
+                            processed = process_record(trace, record, sampling_rate_hz, config, grid, tolerance)
+                        except (ValueError, IndexError, ZeroDivisionError) as error:
+                            raise RuntimeError(f"Record {index} could not be processed: {error}") from error
+                        row = int(positions[index])
+                        _store_record(output, row, processed, config)
+                        written_rows.append(row)
+                        progress.update(1)
+                finally:
+                    mark_processed(output, written_rows)
         if not output[PROCESSED_DATASET][()].all():
             raise RuntimeError("Some records were not returned by the batch source; the file is left unfinished.")
         table = records.join(_statistics_table(output, records.index))
