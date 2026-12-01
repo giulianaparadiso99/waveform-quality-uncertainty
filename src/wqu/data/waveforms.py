@@ -8,6 +8,7 @@ from ``dev_subset`` to ``seisbench`` runs the same analysis on the full data.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -19,6 +20,11 @@ from wqu.data.remote import DEV_INDEX_COLUMN, WAVEFORM_DATASET, ensure_dev_subse
 from wqu.data.sampling import sample_records_per_label
 
 STORED_SAMPLING_RATE_COLUMN = "trace_sampling_rate_hz"
+# Column of the records table of a waveform subset with the index of the record in the combined metadata.
+RECORD_COLUMN = "record"
+SAMPLING_RATE_ATTRIBUTE = "sampling_rate_hz"
+COMPONENTS_ATTRIBUTE = "components"
+PARTIAL_SUFFIX = ".partial.h5"
 
 
 def stored_sampling_rate_hz(metadata: pd.DataFrame) -> float:
@@ -161,3 +167,55 @@ def load_waveforms(records: pd.DataFrame, config: ProjectConfig) -> np.ndarray:
     for batch, traces in iter_waveform_batches(records, config):
         by_index.update(zip(batch.index, traces))
     return np.stack([by_index[index] for index in records.index])
+
+
+def write_waveform_subset(records: pd.DataFrame, config: ProjectConfig, waveforms_path: Path,
+                          records_path: Path) -> pd.DataFrame:
+    """Write the stored traces of some records to a local file, in the format of the development subset.
+
+    The traces are copied unchanged from the configured waveform source (stored sampling rate, fixed length,
+    zero padding included) to the dataset ``waveforms`` of shape (records, components, samples), float32, in
+    the order of ``records``; the file attributes give the sampling rate and the component order. The records
+    table holds every metadata column, the metadata index (``record``) and the row of each trace
+    (``dev_index``): with ``waveforms.source: dev_subset`` and the two paths in ``dev_subset_file`` and
+    ``dev_subset_records_file``, the rest of the code reads these records as the development subset. The file
+    is written under a temporary name and renamed when complete.
+
+    Args:
+        records: Rows of the combined metadata to write.
+        config: Project configuration (waveform source of the traces read).
+        waveforms_path: Output HDF5 file.
+        records_path: Output CSV table of the records.
+
+    Returns:
+        Records table written.
+
+    Raises:
+        ValueError: If there are no records or the index of the records is not unique.
+        FileExistsError: If the output file already exists.
+    """
+    if records.empty:
+        raise ValueError("No records to write.")
+    if not records.index.is_unique:
+        raise ValueError("The index of the records must be unique.")
+    if waveforms_path.exists():
+        raise FileExistsError(f"{waveforms_path} already exists: delete it to write it again.")
+    shape = expected_trace_shape(records, config.data.waveform_length_s)
+    rows = pd.Series(np.arange(len(records)), index=records.index)
+    waveforms_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = waveforms_path.with_suffix(PARTIAL_SUFFIX)
+    with h5py.File(temporary_path, mode="w") as output:
+        stored = output.create_dataset(WAVEFORM_DATASET, shape=(len(records), *shape), dtype="float32",
+                                       chunks=(1, *shape), compression="gzip")
+        output.attrs[SAMPLING_RATE_ATTRIBUTE] = stored_sampling_rate_hz(records)
+        output.attrs[COMPONENTS_ATTRIBUTE] = ",".join(CV_COMPONENTS)
+        for batch, traces in iter_waveform_batches(records, config):
+            if traces.shape[1:] != shape:
+                raise ValueError(f"Traces of shape {traces.shape[1:]}, expected {shape}.")
+            for index, trace in zip(batch.index, traces):
+                stored[rows[index]] = trace
+    temporary_path.replace(waveforms_path)
+    table = records.assign(**{DEV_INDEX_COLUMN: rows.to_numpy()})
+    records_path.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(records_path, index_label=RECORD_COLUMN)
+    return table
