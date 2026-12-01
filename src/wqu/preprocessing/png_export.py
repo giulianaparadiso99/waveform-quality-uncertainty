@@ -8,6 +8,10 @@ the images of notebook 02d in this layout lets their training code run on our da
 The stored grey levels (values in [0, 1]) are written as 8-bit integers (round(255 x value)), the
 quantization of the PNG figures of Shalabi et al., with the highest frequency in the top row as in a
 spectrogram figure. A table maps every exported index to the record it comes from.
+
+``export_stage_pngs`` exports instead the grey-level PNG files of the last step of a chain of image
+steps (``wqu.preprocessing.staged_figures``): the files are copied unchanged, so that the training code
+of Shalabi et al. reads exactly the images produced by the chain.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 
 import h5py
 import numpy as np
@@ -23,6 +28,7 @@ from PIL import Image
 
 from wqu.config import OBSPY_REPRESENTATION
 from wqu.preprocessing.pipeline import FEATURE_INDEX_COLUMN
+from wqu.preprocessing.staged_figures import GREY_MODE, HAS_FIGURE_COLUMN_FORMAT, PNG_SUFFIX, file_name
 
 GREY_LEVELS = 255
 FILE_NAME_FORMAT = "{prefix}_{channel}_{index}.png"
@@ -159,5 +165,107 @@ def export_png_images(
         label_column: labels,
         "class_folder": [class_folders[int(label)].folder for label in labels],
     }, index=ordered.index)
+    table.to_csv(output_dir / EXPORT_TABLE_FILE)
+    return table
+
+
+def stage_image_size(folder: Path, suffix: str) -> tuple[int, int]:
+    """Size of the images of a stage folder, read from its first image.
+
+    Args:
+        folder: Output folder of a step.
+        suffix: File suffix of the images.
+
+    Returns:
+        (width, height) in pixels.
+
+    Raises:
+        FileNotFoundError: If the folder has no image with this suffix.
+    """
+    first = next(iter(sorted(folder.glob(f"*{suffix}"))), None)
+    if first is None:
+        raise FileNotFoundError(f"No {suffix} image in {folder}.")
+    with Image.open(first) as image:
+        return image.size
+
+
+def uniform_grey_png(path: Path, size: tuple[int, int], value: float) -> None:
+    """Write a grey-level PNG of uniform value (the image of a component without figure).
+
+    Args:
+        path: Output file.
+        size: (width, height) in pixels.
+        value: Grey level in [0, 1].
+    """
+    pixels = np.full((size[1], size[0]), grey_levels_to_uint8(np.array([value]))[0], dtype=np.uint8)
+    Image.fromarray(pixels, mode=GREY_MODE).save(path)
+
+
+def export_stage_pngs(
+    folder: Path,
+    suffix: str,
+    figures: pd.DataFrame,
+    labels: pd.Series,
+    class_folders: Mapping[int, ClassFolder],
+    components: Sequence[str],
+    channels: Sequence[str],
+    output_dir: Path,
+    empty_value: float,
+) -> pd.DataFrame:
+    """Copy the grey-level images of a stage folder in the layout of Shalabi et al.
+
+    The export index of a record is its index in the metadata. The image of a component with a
+    figure is copied unchanged (highest frequency in the top row, as drawn); a component without
+    figure gets an image of uniform grey ``empty_value``, as in the feature files, so that the
+    record keeps its three components (the code of Shalabi et al. drops incomplete records).
+
+    Args:
+        folder: Output folder of the last step of a chain (grey-level images).
+        suffix: File suffix of the images (``.png``).
+        figures: Figures table of the records (``has_figure_<component>`` columns), indexed by record.
+        labels: Label of each record of ``figures``.
+        class_folders: Folder and prefix of each label.
+        components: Name of each component, in the order of ``channels``.
+        channels: Channel code written for each component.
+        output_dir: Folder that receives one subfolder per class and the table ``exported_records.csv``.
+        empty_value: Grey level of a component without figure.
+
+    Returns:
+        Table indexed by record with the export index, the label, the class folder and the number of
+        components without figure.
+
+    Raises:
+        ValueError: If the numbers of components and channel codes differ, a label has no class folder,
+            the images are not PNG files or some record has no label.
+    """
+    if len(components) != len(channels):
+        raise ValueError(f"{len(channels)} channel codes for {len(components)} components.")
+    if suffix != PNG_SUFFIX:
+        raise ValueError(f"The code of Shalabi et al. reads PNG files; the images of {folder} are {suffix}.")
+    missing_labels = figures.index.difference(labels.index)
+    if len(missing_labels):
+        raise ValueError(f"{len(missing_labels)} records without label, e.g. {list(missing_labels[:5])}.")
+    unknown = set(labels.loc[figures.index].astype(int)) - set(class_folders)
+    if unknown:
+        raise ValueError(f"No class folder for the labels {sorted(unknown)}.")
+    for class_folder in class_folders.values():
+        (output_dir / class_folder.folder).mkdir(parents=True, exist_ok=True)
+    size = stage_image_size(folder, suffix)
+    rows = []
+    for record, row in figures.iterrows():
+        label = int(labels.loc[record])
+        class_folder = class_folders[label]
+        n_empty = 0
+        for component, channel in zip(components, channels):
+            target = png_path(output_dir, class_folder, channel, int(record))
+            if bool(row[HAS_FIGURE_COLUMN_FORMAT.format(component)]):
+                source = folder / file_name(record, component, suffix)
+                shutil.copyfile(source, target)
+            else:
+                uniform_grey_png(target, size, empty_value)
+                n_empty += 1
+        rows.append({EXPORT_INDEX_COLUMN: int(record), labels.name or "label": label,
+                     "class_folder": class_folder.folder, "components_without_figure": n_empty})
+    table = pd.DataFrame(rows, index=figures.index)
     table.to_csv(output_dir / EXPORT_TABLE_FILE)
     return table
