@@ -34,7 +34,14 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-from wqu.config import ARRAY_RENDERING, CV_GOOD_SOURCE, OBSPY_REPRESENTATION, WINDOW_TIME_AXIS, PreprocessingConfig
+from wqu.config import (
+    ARRAY_RENDERING,
+    CV_GOOD_SOURCE,
+    OBSPY_REPRESENTATION,
+    TRACE_TIME_LIMITS,
+    WINDOW_TIME_AXIS,
+    PreprocessingConfig,
+)
 from wqu.data.loading import CV_COMPONENTS
 from wqu.preprocessing.obspy_spectrogram import ORIGINAL_SAMPLING_RATE_COLUMN, ObspyImage, image_axes, record_image
 from wqu.preprocessing.pipeline import (
@@ -63,6 +70,8 @@ GOOD_SOURCE_SETTINGS: tuple[str, ...] = ("good_source", "mp_repository_name", "m
 # Settings of the figure rendering, left out of the attributes with the array rendering (files written before these
 # options existed still match), and settings that do not change the images.
 FIGURE_SETTINGS: tuple[str, ...] = ("rendering", "figure_colormap", "figure_width_px", "figure_height_px", "figure_dpi")
+# Left out of the attributes at its default (trace), so that the files written before this option existed still match.
+FIGURE_TIME_LIMITS_SETTING = "figure_time_limits"
 NON_IMAGE_SETTINGS: tuple[str, ...] = ("workers",)
 MP_SAMPLING_INTERVAL_COLUMN = "trace_dt_s_orig_mp"
 MP_SAMPLING_RATE_COLUMN = "mp_sampling_rate_hz"
@@ -130,7 +139,7 @@ def setting_attributes(preprocessing: PreprocessingConfig) -> dict[str, object]:
     Returns:
         Mapping from attribute name to value (image settings, decibel floor, window placement). The
         settings of the good-record source are left out with ``good_source: cv`` and those of the figure
-        with ``rendering: array``, so that the files written before these options existed still match;
+        with ``rendering: array`` (the time limits of the figure also at their default, ``trace``), so that the files written before these options existed still match;
         the number of processes is never stored.
     """
     settings = asdict(preprocessing.obspy_spectrogram)
@@ -139,6 +148,8 @@ def setting_attributes(preprocessing: PreprocessingConfig) -> dict[str, object]:
         omitted.extend(GOOD_SOURCE_SETTINGS)
     if settings["rendering"] == ARRAY_RENDERING:
         omitted.extend(FIGURE_SETTINGS)
+    if settings["rendering"] == ARRAY_RENDERING or settings[FIGURE_TIME_LIMITS_SETTING] == TRACE_TIME_LIMITS:
+        omitted.append(FIGURE_TIME_LIMITS_SETTING)
     for key in omitted:
         settings.pop(key)
     attributes: dict[str, object] = {

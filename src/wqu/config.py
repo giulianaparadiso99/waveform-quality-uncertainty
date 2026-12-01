@@ -85,6 +85,11 @@ DEFAULT_FIGURE_COLORMAP = "jet"
 DEFAULT_FIGURE_WIDTH_PX = 640
 DEFAULT_FIGURE_HEIGHT_PX = 480
 DEFAULT_FIGURE_DPI = 100
+# Time axis of the figure: trace = from 0 to the end of the trace (ObsPy: blank bands of half a window at both ends);
+# windows = the span covered by the spectrogram windows (no blank bands).
+TRACE_TIME_LIMITS = "trace"
+WINDOW_TIME_LIMITS = "windows"
+VALID_FIGURE_TIME_LIMITS: tuple[str, ...] = (TRACE_TIME_LIMITS, WINDOW_TIME_LIMITS)
 # Waveforms of the good records in the obspy_spectrogram images: cv = converted acceleration (ESM25GoodCV, as the bad
 # records; default, also when the configuration does not say); mp = manually processed acceleration (ESM25GoodMP, read
 # from the SeisBench server), to test a classifier that could recognize the processing instead of the quality.
@@ -332,6 +337,9 @@ class ObspySpectrogramConfig:
         figure_width_px: Width of the figure in pixels (``figure`` rendering).
         figure_height_px: Height of the figure in pixels (``figure`` rendering).
         figure_dpi: Resolution of the figure (``figure`` rendering).
+        figure_time_limits: ``trace`` (time axis from 0 to the end of the trace, as drawn by ObsPy: blank bands
+            of half a window at both ends, wide for short records) or ``windows`` (time axis limited to the span
+            of the spectrogram windows, no blank bands) (``figure`` rendering).
         workers: Processes computing the images in parallel (does not change the images).
     """
 
@@ -356,6 +364,7 @@ class ObspySpectrogramConfig:
     figure_width_px: int = DEFAULT_FIGURE_WIDTH_PX
     figure_height_px: int = DEFAULT_FIGURE_HEIGHT_PX
     figure_dpi: int = DEFAULT_FIGURE_DPI
+    figure_time_limits: str = TRACE_TIME_LIMITS
     workers: int = 1
 
     @property
@@ -366,6 +375,7 @@ class ObspySpectrogramConfig:
                 (
                     f"figure{self.figure_width_px}x{self.figure_height_px}d{self.figure_dpi}",
                     self.figure_colormap,
+                    *(("windowspan",) if self.figure_time_limits == WINDOW_TIME_LIMITS else ()),
                     self.sampling_rate,
                     self.time_axis,
                     self.frequency_axis,
@@ -1230,6 +1240,7 @@ def _build_obspy_spectrogram_config(section: Mapping[str, Any]) -> ObspySpectrog
         figure_width_px=int(section.get("figure_width_px", DEFAULT_FIGURE_WIDTH_PX)),
         figure_height_px=int(section.get("figure_height_px", DEFAULT_FIGURE_HEIGHT_PX)),
         figure_dpi=int(section.get("figure_dpi", DEFAULT_FIGURE_DPI)),
+        figure_time_limits=str(section.get("figure_time_limits", TRACE_TIME_LIMITS)),
         workers=int(section.get("workers", 1)),
     )
     choices = (
@@ -1241,6 +1252,7 @@ def _build_obspy_spectrogram_config(section: Mapping[str, Any]) -> ObspySpectrog
         ("grayscale", config.grayscale, VALID_OBSPY_GRAYSCALES),
         ("good_source", config.good_source, VALID_GOOD_SOURCES),
         ("rendering", config.rendering, VALID_OBSPY_RENDERINGS),
+        ("figure_time_limits", config.figure_time_limits, VALID_FIGURE_TIME_LIMITS),
     )
     problems = [f"{name} must be one of {valid}" for name, value, valid in choices if value not in valid]
     if min(config.figure_width_px, config.figure_height_px, config.figure_dpi) <= 0:

@@ -7,7 +7,7 @@ reduces it to 64 x 64 and divides by 255 when it loads it. This module follows t
 saves the output of every one, so that a change to a later step, to the order of the steps or a new
 step does not redraw the figures:
 
-1. **figures** (slow): the whole ObsPy figure of each component, saved as an uncompressed RGBA TIFF
+1. **figures** (slow): the whole ObsPy figure of each component, saved as an RGBA TIFF with lossless (deflate) compression
    ``figures/<record>_<component>.tiff`` (no file for a component without figure); ``figures.csv``
    lists the records drawn, with the sampling rate and which components have a figure.
 2. **image steps** (fast): cropping to a fixed pixel box, resizing with a filter, conversion to grey
@@ -15,8 +15,9 @@ step does not redraw the figures:
    steps applied so far, e.g. ``figures/crop80-59-575-426/lanczos540x540/grey/bilinear64x64``: chains
    that start with the same steps share their outputs, and a step already computed is not computed again.
    The outputs are saved as TIFF up to the step given by ``png_from_step`` and as PNG from that step on
-   (the conversion to PNG of Shalabi et al. comes after the LANCZOS resizing). Both formats are lossless:
-   the place of the conversion does not change the pixels.
+   (the conversion to PNG of Shalabi et al. comes after the LANCZOS resizing). Both formats are lossless
+   (the TIFF files are compressed with deflate, as the PNG files): the place of the conversion and the
+   compression do not change the pixels. TIFF files written without compression are read as well.
 3. **arrays**: the images of the last step read back and divided by 255 (the normalization, done when the
    images are loaded, as ``ToTensor`` in their code), rows flipped so that row 0 holds the lowest
    frequency, as in the feature files of the project.
@@ -49,6 +50,8 @@ FIGURES_FOLDER = "figures"
 FIGURES_TABLE = "figures.csv"
 TIFF_SUFFIX = ".tiff"
 PNG_SUFFIX = ".png"
+# Lossless compression of the TIFF files (the PNG files are always compressed with deflate).
+TIFF_COMPRESSION = "tiff_deflate"
 SAMPLING_RATE_COLUMN = "figure_sampling_rate_hz"
 HAS_FIGURE_COLUMN_FORMAT = "has_figure_{}"
 CROP_OPERATION = "crop"
@@ -181,6 +184,19 @@ def step_folder(stage_dir: Path, steps: Sequence[ImageStep]) -> Path:
     return Path(stage_dir, FIGURES_FOLDER, *(step.folder_name for step in steps))
 
 
+def save_image(image: Image.Image, path: Path) -> None:
+    """Save an image losslessly, TIFF files with ``TIFF_COMPRESSION``.
+
+    Args:
+        image: Image to save.
+        path: Output file; its suffix gives the format.
+    """
+    if path.suffix == TIFF_SUFFIX:
+        image.save(path, compression=TIFF_COMPRESSION)
+    else:
+        image.save(path)
+
+
 def step_suffix(position: int, png_from_step: int | None) -> str:
     """File format of the output of a step.
 
@@ -228,7 +244,7 @@ def draw_record_figures(
         row[HAS_FIGURE_COLUMN_FORMAT.format(component)] = drawn
         if drawn:
             rgba, _ = draw_spectrogram_figure(samples, transformed.sampling_rate_hz, settings)
-            Image.fromarray(rgba).save(figures_dir / file_name(record.name, component, TIFF_SUFFIX))
+            save_image(Image.fromarray(rgba), figures_dir / file_name(record.name, component, TIFF_SUFFIX))
     return row
 
 
@@ -341,7 +357,7 @@ def apply_steps(
             output = target / file_name(record, component, target_suffix)
             if not output.exists():
                 with Image.open(source / file_name(record, component, source_suffix)) as image:
-                    step.apply(image).save(output)
+                    save_image(step.apply(image), output)
     return step_folder(stage_dir, steps), step_suffix(len(steps), png_from_step)
 
 

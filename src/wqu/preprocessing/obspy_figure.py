@@ -9,7 +9,9 @@ same steps:
 1. the figure of ``obspy.Trace.spectrogram`` is drawn on a figure of the configured size and
    resolution (by default that of matplotlib, 640 x 480 pixels), with the window, overlap and
    zero-padding of the settings, ``log=True`` for the logarithmic frequency axis and
-   ``dbscale=True`` for the decibel amplitude;
+   ``dbscale=True`` for the decibel amplitude; ObsPy sets the time axis from 0 to the end of the
+   trace, which leaves blank bands of half a window at both ends (wide for short records):
+   ``figure_time_limits: windows`` limits the axis to the span of the windows instead;
 2. the figure is cropped to the data area: the pixels inside the frame of the axes, the frame
    itself excluded;
 3. the colours are converted to grey levels with PIL (ITU-R 601 luminance, 8 bits) and the image is
@@ -33,7 +35,7 @@ from matplotlib.figure import Figure
 from obspy import Trace
 from PIL import Image
 
-from wqu.config import DECIBEL_AMPLITUDE, LOGARITHMIC_FREQUENCY_AXIS, ObspySpectrogramConfig
+from wqu.config import DECIBEL_AMPLITUDE, LOGARITHMIC_FREQUENCY_AXIS, WINDOW_TIME_LIMITS, ObspySpectrogramConfig
 
 GREY_LEVELS = 255
 POINTS_PER_INCH = 72.0
@@ -55,6 +57,29 @@ def window_count(n_samples: int, settings: ObspySpectrogramConfig) -> int:
         return 0
     step = settings.window_samples - int(settings.window_samples * settings.overlap)
     return 1 + (n_samples - settings.window_samples) // step
+
+
+def drawn_time_span(axes: Axes) -> tuple[float, float]:
+    """First and last time covered by the spectrogram drawn by ObsPy on the axes.
+
+    ObsPy draws a mesh of cells (``log=True``) or an image (``log=False``) centred on the windows.
+
+    Args:
+        axes: Axes holding the spectrogram.
+
+    Returns:
+        (start, end) in seconds.
+
+    Raises:
+        ValueError: If the axes hold neither a mesh nor an image.
+    """
+    if axes.collections:
+        times = np.asarray(axes.collections[-1].get_coordinates())[..., 0]
+        return float(times.min()), float(times.max())
+    if axes.images:
+        left, right, _, _ = axes.images[-1].get_extent()
+        return float(min(left, right)), float(max(left, right))
+    raise ValueError("The axes hold no spectrogram.")
 
 
 def draw_spectrogram_figure(samples: np.ndarray, rate_hz: float, settings: ObspySpectrogramConfig) -> tuple[np.ndarray, Axes]:
@@ -86,6 +111,8 @@ def draw_spectrogram_figure(samples: np.ndarray, rate_hz: float, settings: Obspy
         axes=axes,
         show=False,
     )
+    if settings.figure_time_limits == WINDOW_TIME_LIMITS:
+        axes.set_xlim(*drawn_time_span(axes))
     canvas.draw()
     return np.asarray(canvas.buffer_rgba()).copy(), axes
 
