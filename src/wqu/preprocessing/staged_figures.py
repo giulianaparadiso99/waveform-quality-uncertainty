@@ -21,6 +21,11 @@ step does not redraw the figures:
 3. **arrays**: the images of the last step read back and divided by 255 (the normalization, done when the
    images are loaded, as ``ToTensor`` in their code), rows flipped so that row 0 holds the lowest
    frequency, as in the feature files of the project.
+
+When disk space is short, the stages need not be kept: ``store_chain_outputs`` draws the figures in memory,
+applies a whole chain of steps and saves only the outputs of its last step (with a table of the records in
+that folder), and ``apply_steps`` with ``save_intermediate=False`` applies a chain to saved figures saving
+only its last step. The outputs are the same files, in the same folder, as with every stage saved.
 """
 
 from __future__ import annotations
@@ -64,6 +69,8 @@ RESAMPLING_FILTERS: dict[str, Image.Resampling] = {
     "bicubic": Image.Resampling.BICUBIC,
     "lanczos": Image.Resampling.LANCZOS,
 }
+# Table of the records of a chain computed without saving the stages, in the folder of its last step.
+CHAIN_TABLE = "records.csv"
 # Synthetic component drawn once to find the data area of the figures (its position depends only on the figure).
 BOX_PROBE_RATE_HZ = 100.0
 BOX_PROBE_SECONDS = 60.0
@@ -210,18 +217,17 @@ def step_suffix(position: int, png_from_step: int | None) -> str:
     return PNG_SUFFIX if png_from_step is not None and position >= png_from_step else TIFF_SUFFIX
 
 
-def draw_record_figures(
+def record_figures(
     trace: np.ndarray,
     record: pd.Series,
     *,
     stored_rate_hz: float,
     preprocessing: PreprocessingConfig,
     tolerance: float,
-    figures_dir: Path,
     components: Sequence[str],
     rate_column: str = ORIGINAL_SAMPLING_RATE_COLUMN,
-) -> dict[str, float | bool]:
-    """Draw and save as TIFF the whole ObsPy figure of each component of one record.
+) -> tuple[dict[str, float | bool], dict[str, np.ndarray]]:
+    """Draw the whole ObsPy figure of each component of one record, in memory.
 
     Args:
         trace: Stored trace, shape (components, samples).
@@ -229,22 +235,90 @@ def draw_record_figures(
         stored_rate_hz: Sampling rate of the stored traces.
         preprocessing: Preprocessing configuration with the ``obspy_spectrogram`` settings.
         tolerance: Zero threshold used to find the zero padding.
-        figures_dir: Folder of the figures.
         components: Name of each component, in storage order.
         rate_column: Column with the original sampling rate of the waveforms read.
 
     Returns:
-        Row of the figures table: sampling rate of the figures and whether each component has a figure.
+        Tuple (row of the figures table: sampling rate and whether each component has a figure;
+        RGBA pixels of the figure of each component with a figure).
     """
     settings = preprocessing.obspy_spectrogram
     transformed = transformed_segments(trace, record, stored_rate_hz, preprocessing, tolerance, rate_column)
     row: dict[str, float | bool] = {SAMPLING_RATE_COLUMN: transformed.sampling_rate_hz}
+    pixels: dict[str, np.ndarray] = {}
     for component, samples in zip(components, transformed.segments):
         drawn = samples is not None and window_count(len(samples), settings) >= MIN_WINDOWS
         row[HAS_FIGURE_COLUMN_FORMAT.format(component)] = drawn
         if drawn:
-            rgba, _ = draw_spectrogram_figure(samples, transformed.sampling_rate_hz, settings)
-            save_image(Image.fromarray(rgba), figures_dir / file_name(record.name, component, TIFF_SUFFIX))
+            pixels[component], _ = draw_spectrogram_figure(samples, transformed.sampling_rate_hz, settings)
+    return row, pixels
+
+
+def apply_chain(image: Image.Image, steps: Sequence[ImageStep]) -> Image.Image:
+    """Apply a chain of image steps in memory.
+
+    Args:
+        image: PIL image.
+        steps: Steps in order.
+
+    Returns:
+        Output of the last step.
+    """
+    for step in steps:
+        image = step.apply(image)
+    return image
+
+
+def draw_record_figures(
+    trace: np.ndarray,
+    record: pd.Series,
+    *,
+    figures_dir: Path,
+    **drawing: object,
+) -> dict[str, float | bool]:
+    """Draw and save as TIFF the whole ObsPy figure of each component of one record.
+
+    Args:
+        trace: Stored trace, shape (components, samples).
+        record: Metadata row of the record (its name is the record index).
+        figures_dir: Folder of the figures.
+        **drawing: Keyword arguments of ``record_figures`` (sampling rate, configuration, tolerance,
+            components, rate column).
+
+    Returns:
+        Row of the figures table: sampling rate of the figures and whether each component has a figure.
+    """
+    row, pixels = record_figures(trace, record, **drawing)
+    for component, rgba in pixels.items():
+        save_image(Image.fromarray(rgba), figures_dir / file_name(record.name, component, TIFF_SUFFIX))
+    return row
+
+
+def draw_record_chain(
+    trace: np.ndarray,
+    record: pd.Series,
+    *,
+    steps: tuple[ImageStep, ...],
+    output_dir: Path,
+    suffix: str,
+    **drawing: object,
+) -> dict[str, float | bool]:
+    """Draw the figures of one record in memory, apply a chain of steps and save only its last output.
+
+    Args:
+        trace: Stored trace, shape (components, samples).
+        record: Metadata row of the record (its name is the record index).
+        steps: Steps in order.
+        output_dir: Folder of the outputs of the last step.
+        suffix: File suffix of the outputs.
+        **drawing: Keyword arguments of ``record_figures``.
+
+    Returns:
+        Row of the figures table of the record.
+    """
+    row, pixels = record_figures(trace, record, **drawing)
+    for component, rgba in pixels.items():
+        save_image(apply_chain(Image.fromarray(rgba), steps), output_dir / file_name(record.name, component, suffix))
     return row
 
 
@@ -261,6 +335,47 @@ def read_figures_table(stage_dir: Path) -> pd.DataFrame:
     return pd.read_csv(path, index_col=0) if path.is_file() else pd.DataFrame()
 
 
+def _store_records(
+    records: pd.DataFrame,
+    batch_source: Callable[[pd.DataFrame], Iterable[tuple[pd.DataFrame, np.ndarray]]],
+    worker: Callable[..., dict[str, float | bool]],
+    table_path: Path,
+    workers: int,
+    description: str,
+) -> pd.DataFrame:
+    """Run a drawing function on the records not in a table yet, in parallel, writing the table after every batch.
+
+    Args:
+        records: Metadata rows of the records.
+        batch_source: Function returning (records, traces) batches for a subset of the records.
+        worker: Function of (trace, record) returning the row of the record (saving its images).
+        table_path: Table of the records done (read to resume, written after every batch).
+        workers: Processes.
+        description: Label of the progress bar.
+
+    Returns:
+        Table of all the records done.
+    """
+    table_path.parent.mkdir(parents=True, exist_ok=True)
+    table = pd.read_csv(table_path, index_col=0) if table_path.is_file() else pd.DataFrame()
+    missing = records[~records.index.isin(table.index)]
+    with tqdm(total=len(records), initial=len(records) - len(missing), desc=description) as progress, \
+            image_mapper(workers) as map_records:
+        for batch, traces in batch_source(missing):
+            rows = list(map_records(worker, list(traces), [record for _, record in batch.iterrows()]))
+            table = pd.concat([table, pd.DataFrame(rows, index=batch.index)])
+            table.to_csv(table_path)
+            progress.update(len(batch))
+    return table
+
+
+def _drawing_arguments(stored_rate_hz: float, preprocessing: PreprocessingConfig, tolerance: float,
+                       components: Sequence[str], rate_column: str) -> dict[str, object]:
+    """Keyword arguments of ``record_figures``."""
+    return {"stored_rate_hz": stored_rate_hz, "preprocessing": preprocessing, "tolerance": tolerance,
+            "components": tuple(components), "rate_column": rate_column}
+
+
 def store_figures(
     records: pd.DataFrame,
     batch_source: Callable[[pd.DataFrame], Iterable[tuple[pd.DataFrame, np.ndarray]]],
@@ -271,7 +386,7 @@ def store_figures(
     components: Sequence[str],
     rate_column: str = ORIGINAL_SAMPLING_RATE_COLUMN,
 ) -> pd.DataFrame:
-    """Draw the figures of the records not drawn yet (stage 1, resumable).
+    """Draw and save the figures of the records not drawn yet (stage 1, resumable).
 
     The figures are drawn in ``preprocessing.obspy_spectrogram.workers`` processes; the figures table is
     written after every batch, so an interrupted run resumes from the records not in it.
@@ -290,20 +405,71 @@ def store_figures(
         Figures table of all the records drawn in the folder.
     """
     figures_dir = step_folder(stage_dir, ())
-    figures_dir.mkdir(parents=True, exist_ok=True)
-    table = read_figures_table(stage_dir)
-    missing = records[~records.index.isin(table.index)]
-    draw = partial(draw_record_figures, stored_rate_hz=stored_rate_hz, preprocessing=preprocessing,
-                   tolerance=tolerance, figures_dir=figures_dir, components=tuple(components),
-                   rate_column=rate_column)
-    with tqdm(total=len(records), initial=len(records) - len(missing), desc="figures") as progress, \
-            image_mapper(preprocessing.obspy_spectrogram.workers) as map_records:
-        for batch, traces in batch_source(missing):
-            rows = list(map_records(draw, list(traces), [record for _, record in batch.iterrows()]))
-            table = pd.concat([table, pd.DataFrame(rows, index=batch.index)])
-            table.to_csv(figures_dir / FIGURES_TABLE)
-            progress.update(len(batch))
-    return table
+    worker = partial(draw_record_figures, figures_dir=figures_dir,
+                     **_drawing_arguments(stored_rate_hz, preprocessing, tolerance, components, rate_column))
+    return _store_records(records, batch_source, worker, figures_dir / FIGURES_TABLE,
+                          preprocessing.obspy_spectrogram.workers, "figures")
+
+
+def store_chain_outputs(
+    records: pd.DataFrame,
+    batch_source: Callable[[pd.DataFrame], Iterable[tuple[pd.DataFrame, np.ndarray]]],
+    stored_rate_hz: float,
+    preprocessing: PreprocessingConfig,
+    tolerance: float,
+    stage_dir: Path,
+    components: Sequence[str],
+    steps: Sequence[ImageStep],
+    png_from_step: int | None,
+    rate_column: str = ORIGINAL_SAMPLING_RATE_COLUMN,
+) -> tuple[Path, str, pd.DataFrame]:
+    """Draw the figures in memory, apply a chain of steps and save only the outputs of its last step (resumable).
+
+    Neither the figures nor the intermediate steps are saved. The outputs go to the folder of the last
+    step, the same as with ``store_figures`` and ``apply_steps``, with the table ``records.csv`` of the
+    records done (the figures table of these records); an interrupted run resumes from the records not in it.
+
+    Args:
+        records: Metadata rows of the records.
+        batch_source: Function returning (records, traces) batches for a subset of the records.
+        stored_rate_hz: Sampling rate of the stored traces.
+        preprocessing: Preprocessing configuration with the ``obspy_spectrogram`` settings.
+        tolerance: Zero threshold used to find the zero padding.
+        stage_dir: Folder of the stages.
+        components: Name of each component, in storage order.
+        steps: Steps in order (at least one).
+        png_from_step: First step (from 1) saved as PNG, as in ``apply_steps``; only the format of the last
+            step matters here.
+        rate_column: Column with the original sampling rate of the waveforms read.
+
+    Returns:
+        Tuple (folder of the outputs, their file suffix, table of the records done).
+
+    Raises:
+        ValueError: If there are no steps or ``png_from_step`` is outside 1 to the number of steps.
+    """
+    _check_chain(steps, png_from_step)
+    output_dir = step_folder(stage_dir, steps)
+    suffix = step_suffix(len(steps), png_from_step)
+    worker = partial(draw_record_chain, steps=tuple(steps), output_dir=output_dir, suffix=suffix,
+                     **_drawing_arguments(stored_rate_hz, preprocessing, tolerance, components, rate_column))
+    table = _store_records(records, batch_source, worker, output_dir / CHAIN_TABLE,
+                           preprocessing.obspy_spectrogram.workers, f"figures and {len(steps)} steps")
+    return output_dir, suffix, table
+
+
+def read_chain_table(stage_dir: Path, steps: Sequence[ImageStep]) -> pd.DataFrame:
+    """Table of the records of a chain computed by ``store_chain_outputs`` (empty if none).
+
+    Args:
+        stage_dir: Folder of the stages.
+        steps: Steps of the chain.
+
+    Returns:
+        Table indexed by record.
+    """
+    path = step_folder(stage_dir, steps) / CHAIN_TABLE
+    return pd.read_csv(path, index_col=0) if path.is_file() else pd.DataFrame()
 
 
 def figure_names(figures: pd.DataFrame, components: Sequence[str]) -> list[tuple[object, str]]:
@@ -320,16 +486,31 @@ def figure_names(figures: pd.DataFrame, components: Sequence[str]) -> list[tuple
             if bool(row[HAS_FIGURE_COLUMN_FORMAT.format(component)])]
 
 
+def _check_chain(steps: Sequence[ImageStep], png_from_step: int | None) -> None:
+    """Check that a chain has steps and a valid first PNG step.
+
+    Raises:
+        ValueError: If there are no steps or ``png_from_step`` is outside 1 to the number of steps.
+    """
+    if not steps:
+        raise ValueError("A chain needs at least one step.")
+    if png_from_step is not None and not 1 <= png_from_step <= len(steps):
+        raise ValueError(f"png_from_step must be between 1 and {len(steps)}, or None; got {png_from_step}.")
+
+
 def apply_steps(
     stage_dir: Path,
     steps: Sequence[ImageStep],
     figures: pd.DataFrame,
     components: Sequence[str],
     png_from_step: int | None,
+    save_intermediate: bool = True,
 ) -> tuple[Path, str]:
-    """Apply a chain of image steps to the saved figures, saving the output of every step (stage 2).
+    """Apply a chain of image steps to the saved figures (stage 2).
 
-    Outputs already saved by an earlier run, or by another chain with the same first steps, are reused.
+    With ``save_intermediate`` the output of every step is saved, and outputs already saved by an earlier
+    run, or by another chain with the same first steps, are reused. Without it the whole chain is applied in
+    memory to each figure and only the outputs of the last step are saved (those already saved are reused).
 
     Args:
         stage_dir: Folder of the stages.
@@ -338,26 +519,30 @@ def apply_steps(
         components: Name of each component.
         png_from_step: First step (from 1) whose output is saved as PNG; the earlier ones are saved as TIFF.
             None keeps TIFF everywhere.
+        save_intermediate: Whether to save the outputs of the steps before the last one.
 
     Returns:
         Tuple (folder of the outputs of the last step, their file suffix).
 
     Raises:
-        ValueError: If ``png_from_step`` is outside 1 to the number of steps.
+        ValueError: If there are no steps or ``png_from_step`` is outside 1 to the number of steps.
     """
-    if png_from_step is not None and not 1 <= png_from_step <= len(steps):
-        raise ValueError(f"png_from_step must be between 1 and {len(steps)}, or None; got {png_from_step}.")
+    _check_chain(steps, png_from_step)
     pairs = figure_names(figures, components)
-    for position, step in enumerate(steps, start=1):
-        source = step_folder(stage_dir, steps[:position - 1])
+    chains = (tuple((position, steps[position - 1:position]) for position in range(1, len(steps) + 1))
+              if save_intermediate else ((len(steps), tuple(steps)),))
+    for position, chain in chains:
+        source = step_folder(stage_dir, steps[:position - len(chain)])
+        source_suffix = step_suffix(position - len(chain), png_from_step)
         target = step_folder(stage_dir, steps[:position])
-        source_suffix, target_suffix = step_suffix(position - 1, png_from_step), step_suffix(position, png_from_step)
+        target_suffix = step_suffix(position, png_from_step)
         target.mkdir(parents=True, exist_ok=True)
-        for record, component in tqdm(pairs, desc=f"{position}. {step.folder_name}"):
+        label = steps[position - 1].folder_name if save_intermediate else f"{len(steps)} steps, last saved"
+        for record, component in tqdm(pairs, desc=f"{position}. {label}"):
             output = target / file_name(record, component, target_suffix)
             if not output.exists():
                 with Image.open(source / file_name(record, component, source_suffix)) as image:
-                    save_image(step.apply(image), output)
+                    save_image(apply_chain(image, chain), output)
     return step_folder(stage_dir, steps), step_suffix(len(steps), png_from_step)
 
 
