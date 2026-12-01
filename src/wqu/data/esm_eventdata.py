@@ -11,23 +11,61 @@ downloaded traces with the ESM25 traces of SeisBench used in this project:
   them for every record);
 - agreement of the images drawn from the two versions.
 
+It also downloads many records (resumable, with retries for unstable connections) and applies a chain of
+image steps (``wqu.preprocessing.staged_figures``) to the figures drawn from the downloaded traces, at their
+native sampling rate, saving only the output of the last step.
+
 Reading the downloaded files needs ``pyasdf``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from functools import partial
+import http.client
 from pathlib import Path
+import time
 
 import numpy as np
+import pandas as pd
 import pyasdf
 from obspy import Stream, Trace
+from PIL import Image
 from scipy.signal import correlate
+from tqdm.auto import tqdm
+
+from wqu.config import ObspySpectrogramConfig
+from wqu.data.remote_datasets import download_file
+from wqu.preprocessing.obspy_figure import MIN_WINDOWS, draw_spectrogram_figure, window_count
+from wqu.preprocessing.staged_figures import (
+    CHAIN_TABLE,
+    HAS_FIGURE_COLUMN_FORMAT,
+    SAMPLING_RATE_COLUMN,
+    ImageStep,
+    apply_chain,
+    file_name,
+    save_image,
+    step_folder,
+    step_suffix,
+    store_records,
+)
 
 EVENTDATA_URL_FORMAT = (
     "https://esm-db.eu/esmws/eventdata/1/query?eventid={event}&network={network}&station={station}"
     "&location={location}&channel={channel}*&processing-type=CV&data-type=ACC&add-auxiliary-data=True"
 )
 N_COMPONENTS = 3
+DOWNLOAD_SUFFIX = ".h5"
+# Errors of a request that can be transient on an unstable connection (network, timeout, truncated response).
+DOWNLOAD_ERRORS = (OSError, http.client.HTTPException)
+DEFAULT_DOWNLOAD_RETRIES = 3
+DEFAULT_RETRY_WAIT_S = 10.0
+STATUS_COLUMN = "status"
+CACHED_STATUS = "cached"
+DOWNLOADED_STATUS = "ok"
+FAILED_STATUS_PREFIX = "failed"
+# Records whose figures are drawn per batch (the progress and the table of records done are updated per batch).
+DRAWING_BATCH_RECORDS = 64
 
 
 def eventdata_url(event: str, network: str, station: str, location: str, channel: str) -> str:
@@ -47,6 +85,27 @@ def eventdata_url(event: str, network: str, station: str, location: str, channel
                                        channel=channel)
 
 
+def read_eventdata_traces(path: Path) -> Stream:
+    """Read the first trace of every waveform tag of the first station of a downloaded ASDF file.
+
+    Args:
+        path: ASDF file returned by the event-data service.
+
+    Returns:
+        Stream with one trace per waveform tag, in the order of the tags.
+
+    Raises:
+        ValueError: If the file holds no station or no waveform tag.
+    """
+    with pyasdf.ASDFDataSet(str(path), mode="r") as dataset:
+        stations = dataset.waveforms.list()
+        tags = list(dataset.waveform_tags)
+        if not stations or not tags:
+            raise ValueError(f"{path} holds {len(stations)} stations and {len(tags)} waveform tags.")
+        station = dataset.waveforms[stations[0]]
+        return Stream(traces=[station[tag][0].copy() for tag in tags])
+
+
 def read_eventdata(path: Path) -> Stream:
     """Read a downloaded ASDF file as ``read_h5`` of Shalabi et al.
 
@@ -59,13 +118,10 @@ def read_eventdata(path: Path) -> Stream:
     Raises:
         ValueError: If the file holds no station or fewer than three waveform tags.
     """
-    with pyasdf.ASDFDataSet(str(path), mode="r") as dataset:
-        stations = dataset.waveforms.list()
-        tags = list(dataset.waveform_tags)
-        if not stations or len(tags) < N_COMPONENTS:
-            raise ValueError(f"{path} holds {len(stations)} stations and {len(tags)} waveform tags.")
-        station = dataset.waveforms[stations[0]]
-        return Stream(traces=[station[tag][0].copy() for tag in tags[:N_COMPONENTS]])
+    stream = read_eventdata_traces(path)
+    if len(stream) < N_COMPONENTS:
+        raise ValueError(f"{path} holds {len(stream)} waveform tags, fewer than {N_COMPONENTS}.")
+    return Stream(traces=list(stream)[:N_COMPONENTS])
 
 
 def trace_with_orientation(stream: Stream, orientation: str) -> Trace:
@@ -149,3 +205,183 @@ def image_agreement(reference: np.ndarray, candidate: np.ndarray) -> dict[str, f
         "image_max_abs_difference": float(difference.max()),
         "image_correlation": float(np.corrcoef(reference.ravel(), candidate.ravel())[0, 1]),
     }
+
+
+def eventdata_path(download_dir: Path, record: object) -> Path:
+    """File of a downloaded record.
+
+    Args:
+        download_dir: Folder of the downloads.
+        record: Index of the record in the ESM25 metadata.
+
+    Returns:
+        ``download_dir/<record>.h5``.
+    """
+    return download_dir / f"{record}{DOWNLOAD_SUFFIX}"
+
+
+def record_url(record: pd.Series, key_columns: Sequence[str]) -> str:
+    """Event-data URL of a record from its event, network, station, location and channel columns.
+
+    Args:
+        record: Metadata row.
+        key_columns: Event, network, station, location and channel columns, in this order.
+
+    Returns:
+        URL of ``eventdata_url`` (a missing location becomes empty).
+    """
+    return eventdata_url(*(str(record[column]) if pd.notna(record[column]) else "" for column in key_columns))
+
+
+def download_records(records: pd.DataFrame, key_columns: Sequence[str], download_dir: Path, *, timeout_s: float,
+                     method: str, retries: int = DEFAULT_DOWNLOAD_RETRIES,
+                     retry_wait_s: float = DEFAULT_RETRY_WAIT_S) -> pd.DataFrame:
+    """Download the records not downloaded yet, retrying the requests that fail.
+
+    Every file is written under a temporary name and renamed when complete, so an interrupted run leaves no
+    partial file: running the function again downloads only the missing records (including those that failed).
+
+    Args:
+        records: Metadata rows of the records.
+        key_columns: Event, network, station, location and channel columns, in this order.
+        download_dir: Folder of the downloads.
+        timeout_s: Timeout of each request.
+        method: HTTP method of the service.
+        retries: Further attempts after a failed request.
+        retry_wait_s: Wait before the first new attempt (doubled at each attempt).
+
+    Returns:
+        Table per record: status (``cached``, ``ok`` or ``failed: <error>``), attempts, seconds and megabytes.
+
+    Raises:
+        ValueError: If ``retries`` is negative.
+    """
+    if retries < 0:
+        raise ValueError("retries must be non-negative.")
+    rows = []
+    progress = tqdm(records.iterrows(), total=len(records), desc="downloads")
+    for index, record in progress:
+        path = eventdata_path(download_dir, index)
+        started = time.perf_counter()
+        status, attempts = CACHED_STATUS, 0
+        while not path.exists():
+            attempts += 1
+            try:
+                download_file(record_url(record, key_columns), path, timeout_s=timeout_s, method=method,
+                              show_progress=False)
+                status = DOWNLOADED_STATUS
+            except DOWNLOAD_ERRORS as error:
+                if attempts > retries:
+                    status = f"{FAILED_STATUS_PREFIX}: {type(error).__name__}: {error}"
+                    break
+                time.sleep(retry_wait_s * 2 ** (attempts - 1))
+        rows.append({"record": index, STATUS_COLUMN: status, "attempts": attempts,
+                     "seconds": time.perf_counter() - started,
+                     "megabytes": path.stat().st_size / 1e6 if path.exists() else np.nan})
+        progress.set_postfix(failed=sum(row[STATUS_COLUMN].startswith(FAILED_STATUS_PREFIX) for row in rows))
+    return pd.DataFrame(rows).set_index("record")
+
+
+def eventdata_figures(path: Path, record: pd.Series, *, settings: ObspySpectrogramConfig,
+                      components: Sequence[str], orientation_columns: Sequence[str]
+                      ) -> tuple[dict[str, float | bool], dict[str, np.ndarray]]:
+    """Draw the whole ObsPy figure of each component of a downloaded record, at its native sampling rate.
+
+    All the traces of the file are read (not only the first three tags, as ``read_eventdata``); the component
+    of each name is the trace whose channel ends with the orientation code of the record (as in the ESM25
+    metadata). A component without such trace, or too short for a spectrogram, has no figure.
+
+    Args:
+        path: Downloaded file.
+        record: Metadata row of the record.
+        settings: Figure settings.
+        components: Name of each component.
+        orientation_columns: Metadata column with the orientation code of each component.
+
+    Returns:
+        Tuple (row of the figures table: sampling rate of the traces and whether each component has a figure;
+        RGBA pixels of the figure of each component with a figure).
+    """
+    stream = read_eventdata_traces(path)
+    row: dict[str, float | bool] = {SAMPLING_RATE_COLUMN: float(stream[0].stats.sampling_rate)}
+    pixels: dict[str, np.ndarray] = {}
+    for component, orientation_column in zip(components, orientation_columns):
+        try:
+            trace = trace_with_orientation(stream, str(record[orientation_column]))
+        except KeyError:
+            row[HAS_FIGURE_COLUMN_FORMAT.format(component)] = False
+            continue
+        samples = trace.data.astype(np.float64)
+        drawn = window_count(len(samples), settings) >= MIN_WINDOWS
+        row[HAS_FIGURE_COLUMN_FORMAT.format(component)] = drawn
+        if drawn:
+            pixels[component], _ = draw_spectrogram_figure(samples, float(trace.stats.sampling_rate), settings)
+    return row, pixels
+
+
+def draw_eventdata_chain(path: Path, record: pd.Series, *, steps: tuple[ImageStep, ...], output_dir: Path,
+                         suffix: str, **drawing: object) -> dict[str, float | bool]:
+    """Draw the figures of a downloaded record in memory, apply a chain of steps and save only its last output.
+
+    Args:
+        path: Downloaded file.
+        record: Metadata row of the record (its name is the record index).
+        steps: Steps in order.
+        output_dir: Folder of the outputs of the last step.
+        suffix: File suffix of the outputs.
+        **drawing: Keyword arguments of ``eventdata_figures``.
+
+    Returns:
+        Row of the figures table of the record.
+    """
+    row, pixels = eventdata_figures(path, record, **drawing)
+    for component, rgba in pixels.items():
+        save_image(apply_chain(Image.fromarray(rgba), steps), output_dir / file_name(record.name, component, suffix))
+    return row
+
+
+def store_eventdata_chain_outputs(records: pd.DataFrame, download_dir: Path, settings: ObspySpectrogramConfig,
+                                  stage_dir: Path, components: Sequence[str], orientation_columns: Sequence[str],
+                                  steps: Sequence[ImageStep], png_from_step: int | None
+                                  ) -> tuple[Path, str, pd.DataFrame]:
+    """Apply a chain of image steps to the figures of downloaded records, saving only its last step (resumable).
+
+    As ``wqu.preprocessing.staged_figures.store_chain_outputs``, with the traces read from the downloaded files
+    at their native sampling rate instead of the ESM25 traces.
+
+    Args:
+        records: Metadata rows of downloaded records.
+        download_dir: Folder of the downloads.
+        settings: Figure settings (``workers`` processes draw the figures).
+        stage_dir: Folder of the stages of the downloaded records.
+        components: Name of each component.
+        orientation_columns: Metadata column with the orientation code of each component.
+        steps: Steps in order (at least one).
+        png_from_step: First step (from 1) saved as PNG, as in ``apply_steps``.
+
+    Returns:
+        Tuple (folder of the outputs, their file suffix, table of the records done).
+
+    Raises:
+        FileNotFoundError: If some records have no downloaded file.
+        ValueError: If there are no steps.
+    """
+    if not steps:
+        raise ValueError("A chain needs at least one step.")
+    missing = [index for index in records.index if not eventdata_path(download_dir, index).exists()]
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} records not downloaded, e.g. {missing[:5]}.")
+    output_dir = step_folder(stage_dir, steps)
+    suffix = step_suffix(len(steps), png_from_step)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def batch_source(selected: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, list[Path]]]:
+        for start in range(0, len(selected), DRAWING_BATCH_RECORDS):
+            batch = selected.iloc[start:start + DRAWING_BATCH_RECORDS]
+            yield batch, [eventdata_path(download_dir, index) for index in batch.index]
+
+    worker = partial(draw_eventdata_chain, steps=tuple(steps), output_dir=output_dir, suffix=suffix,
+                     settings=settings, components=tuple(components), orientation_columns=tuple(orientation_columns))
+    table = store_records(records, batch_source, worker, output_dir / CHAIN_TABLE, settings.workers,
+                          f"downloaded records, {len(steps)} steps")
+    return output_dir, suffix, table

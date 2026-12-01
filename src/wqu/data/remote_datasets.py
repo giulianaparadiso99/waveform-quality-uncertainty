@@ -64,7 +64,8 @@ def remote_file_size(url: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> int:
     return int(length)
 
 
-def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S, method: str = "GET") -> Path:
+def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S, method: str = "GET",
+                  show_progress: bool = True) -> Path:
     """Download a file, written under a temporary name and renamed when complete.
 
     Args:
@@ -72,6 +73,7 @@ def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S, me
         path: Destination (its folder is created if needed).
         timeout_s: Timeout of the connection.
         method: HTTP method (``GET``, or ``POST`` for web services queried that way).
+        show_progress: Whether to show a progress bar of the bytes received.
 
     Returns:
         The destination path.
@@ -85,7 +87,8 @@ def download_file(url: str, path: Path, timeout_s: float = DEFAULT_TIMEOUT_S, me
     request = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method)
     with urllib.request.urlopen(request, timeout=timeout_s) as response, partial.open("wb") as output:
         total = response.headers.get(CONTENT_LENGTH_HEADER)
-        with tqdm(total=int(total) if total else None, unit="B", unit_scale=True, desc=path.name) as progress:
+        with tqdm(total=int(total) if total else None, unit="B", unit_scale=True, desc=path.name,
+                  disable=not show_progress) as progress:
             while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
                 output.write(chunk)
                 progress.update(len(chunk))

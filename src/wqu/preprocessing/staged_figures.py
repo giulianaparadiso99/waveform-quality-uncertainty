@@ -335,7 +335,7 @@ def read_figures_table(stage_dir: Path) -> pd.DataFrame:
     return pd.read_csv(path, index_col=0) if path.is_file() else pd.DataFrame()
 
 
-def _store_records(
+def store_records(
     records: pd.DataFrame,
     batch_source: Callable[[pd.DataFrame], Iterable[tuple[pd.DataFrame, np.ndarray]]],
     worker: Callable[..., dict[str, float | bool]],
@@ -345,10 +345,13 @@ def _store_records(
 ) -> pd.DataFrame:
     """Run a drawing function on the records not in a table yet, in parallel, writing the table after every batch.
 
+    The batch source may yield the traces of the records or any other per-record input of the worker (for
+    example the paths of downloaded files).
+
     Args:
         records: Metadata rows of the records.
-        batch_source: Function returning (records, traces) batches for a subset of the records.
-        worker: Function of (trace, record) returning the row of the record (saving its images).
+        batch_source: Function returning (records, inputs) batches for a subset of the records.
+        worker: Function of (input, record) returning the row of the record (saving its images).
         table_path: Table of the records done (read to resume, written after every batch).
         workers: Processes.
         description: Label of the progress bar.
@@ -407,7 +410,7 @@ def store_figures(
     figures_dir = step_folder(stage_dir, ())
     worker = partial(draw_record_figures, figures_dir=figures_dir,
                      **_drawing_arguments(stored_rate_hz, preprocessing, tolerance, components, rate_column))
-    return _store_records(records, batch_source, worker, figures_dir / FIGURES_TABLE,
+    return store_records(records, batch_source, worker, figures_dir / FIGURES_TABLE,
                           preprocessing.obspy_spectrogram.workers, "figures")
 
 
@@ -453,7 +456,7 @@ def store_chain_outputs(
     suffix = step_suffix(len(steps), png_from_step)
     worker = partial(draw_record_chain, steps=tuple(steps), output_dir=output_dir, suffix=suffix,
                      **_drawing_arguments(stored_rate_hz, preprocessing, tolerance, components, rate_column))
-    table = _store_records(records, batch_source, worker, output_dir / CHAIN_TABLE,
+    table = store_records(records, batch_source, worker, output_dir / CHAIN_TABLE,
                            preprocessing.obspy_spectrogram.workers, f"figures and {len(steps)} steps")
     return output_dir, suffix, table
 
