@@ -62,3 +62,17 @@ def test_twins_in_training_shares() -> None:
     assert (shares["share with a same-label twin in training"] <= shares["share with a twin in training"]).all()
     with pytest.raises(ValueError):
         twins_in_training_shares(groups, labels, per_class=100, n_folds=5, seed=0, class_names=CLASS_NAMES)
+
+
+def test_labels_for_records() -> None:
+    from wqu.data.esm_flatfile import labels_for_records
+
+    flatfile = pd.DataFrame({"esm_event_id": ["E1", "E1", "E2", "E2"], "network_code": ["IT"] * 4,
+                             "station_code": ["A", "B", "C", "C"], "location_code": ["", "", "", ""],
+                             "channel_code": ["HN"] * 4, "processing_status": ["processed", "discarded", "processed",
+                                                                               "processed"]})
+    records = pd.DataFrame({"event": ["E1", "E1", "E2", "E9"], "network": ["IT"] * 4, "station": ["A", "B", "C", "A"],
+                            "location": [np.nan] * 4, "channel": ["HN"] * 4}, index=[10, 11, 12, 13])
+    labels = labels_for_records(records, ("event", "network", "station", "location", "channel"), flatfile)
+    assert labels.loc[10] == 0 and labels.loc[11] == 1
+    assert pd.isna(labels.loc[12]) and pd.isna(labels.loc[13])

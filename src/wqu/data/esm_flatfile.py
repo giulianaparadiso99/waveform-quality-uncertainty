@@ -87,6 +87,38 @@ def record_keys(table: pd.DataFrame, key_columns: Sequence[str]) -> pd.Series:
     return keys.rename(KEY_COLUMN)
 
 
+def unique_by_key(values: pd.Series, keys: pd.Series) -> pd.Series:
+    """Values indexed by record key, without the keys that appear more than once (ambiguous).
+
+    Args:
+        values: Values aligned with ``keys``.
+        keys: Record keys (``record_keys``).
+
+    Returns:
+        Series indexed by the keys found exactly once.
+    """
+    indexed = pd.Series(values.to_numpy(), index=keys.to_numpy(), name=values.name)
+    return indexed[~indexed.index.duplicated(keep=False)]
+
+
+def labels_for_records(records: pd.DataFrame, record_key_columns: Sequence[str], flatfile: pd.DataFrame,
+                       flatfile_key_columns: Sequence[str] = FLATFILE_KEY_COLUMNS) -> pd.Series:
+    """Label of the flatfile (processing status) of each record of another table, matched by record key.
+
+    Args:
+        records: Records to label (for example rows of the ESM25 metadata).
+        record_key_columns: Event, network, station, location and channel columns of ``records``.
+        flatfile: Flatfile table.
+        flatfile_key_columns: The same columns in the flatfile.
+
+    Returns:
+        Labels aligned with ``records`` (missing for a record not found, found more than once, or with another
+        processing status).
+    """
+    by_key = unique_by_key(flatfile_labels(flatfile), record_keys(flatfile, flatfile_key_columns))
+    return record_keys(records, record_key_columns).map(by_key).astype("Int64").rename("flatfile_label")
+
+
 def match_records(flatfile_keys: pd.Series, esm25_keys: pd.Series) -> pd.Series:
     """Where each key is found: flatfile only, ESM25 only or both.
 
