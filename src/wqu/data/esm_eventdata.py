@@ -26,6 +26,7 @@ import http.client
 from pathlib import Path
 import time
 
+import h5py
 import numpy as np
 import pandas as pd
 import pyasdf
@@ -64,6 +65,9 @@ STATUS_COLUMN = "status"
 CACHED_STATUS = "cached"
 DOWNLOADED_STATUS = "ok"
 FAILED_STATUS_PREFIX = "failed"
+INVALID_STATUS_PREFIX = "failed: not an HDF5 file"
+# Characters of an invalid response shown in its status (the service answers some requests with a text message).
+RESPONSE_PREVIEW_CHARACTERS = 120
 # Records whose figures are drawn per batch (the progress and the table of records done are updated per batch).
 DRAWING_BATCH_RECORDS = 64
 
@@ -233,13 +237,42 @@ def record_url(record: pd.Series, key_columns: Sequence[str]) -> str:
     return eventdata_url(*(str(record[column]) if pd.notna(record[column]) else "" for column in key_columns))
 
 
+def is_valid_download(path: Path) -> bool:
+    """Whether a downloaded file exists and is an HDF5 file (the ASDF format is HDF5).
+
+    Args:
+        path: Downloaded file.
+
+    Returns:
+        True for an existing HDF5 file.
+    """
+    return path.is_file() and h5py.is_hdf5(path)
+
+
+def response_preview(path: Path) -> str:
+    """Start of a downloaded file that is not HDF5, as text (the message of the service, if any).
+
+    Args:
+        path: Downloaded file.
+
+    Returns:
+        Its first characters on one line, or a note if it is empty.
+    """
+    content = path.read_bytes()[:RESPONSE_PREVIEW_CHARACTERS]
+    text = content.decode("utf-8", errors="replace").replace("\n", " ").strip()
+    return text if text else "empty response"
+
+
 def download_records(records: pd.DataFrame, key_columns: Sequence[str], download_dir: Path, *, timeout_s: float,
                      method: str, retries: int = DEFAULT_DOWNLOAD_RETRIES,
                      retry_wait_s: float = DEFAULT_RETRY_WAIT_S) -> pd.DataFrame:
-    """Download the records not downloaded yet, retrying the requests that fail.
+    """Download the records without a valid file yet, retrying the requests that fail.
 
     Every file is written under a temporary name and renamed when complete, so an interrupted run leaves no
-    partial file: running the function again downloads only the missing records (including those that failed).
+    partial file. A response that is not an HDF5 file (the service answers some requests with a text message)
+    is deleted and reported with its first characters, without new attempts; an existing file that is not
+    HDF5 (from an earlier run) is deleted and requested again. Running the function again requests only the
+    records without a valid file.
 
     Args:
         records: Metadata rows of the records.
@@ -247,11 +280,12 @@ def download_records(records: pd.DataFrame, key_columns: Sequence[str], download
         download_dir: Folder of the downloads.
         timeout_s: Timeout of each request.
         method: HTTP method of the service.
-        retries: Further attempts after a failed request.
+        retries: Further attempts after a failed request (network errors and timeouts).
         retry_wait_s: Wait before the first new attempt (doubled at each attempt).
 
     Returns:
-        Table per record: status (``cached``, ``ok`` or ``failed: <error>``), attempts, seconds and megabytes.
+        Table per record: status (``cached``, ``ok``, ``failed: <error>`` or ``failed: not an HDF5 file:
+        <start of the response>``), attempts, seconds and megabytes.
 
     Raises:
         ValueError: If ``retries`` is negative.
@@ -262,6 +296,8 @@ def download_records(records: pd.DataFrame, key_columns: Sequence[str], download
     progress = tqdm(records.iterrows(), total=len(records), desc="downloads")
     for index, record in progress:
         path = eventdata_path(download_dir, index)
+        if path.exists() and not is_valid_download(path):
+            path.unlink()
         started = time.perf_counter()
         status, attempts = CACHED_STATUS, 0
         while not path.exists():
@@ -269,12 +305,18 @@ def download_records(records: pd.DataFrame, key_columns: Sequence[str], download
             try:
                 download_file(record_url(record, key_columns), path, timeout_s=timeout_s, method=method,
                               show_progress=False)
-                status = DOWNLOADED_STATUS
             except DOWNLOAD_ERRORS as error:
                 if attempts > retries:
                     status = f"{FAILED_STATUS_PREFIX}: {type(error).__name__}: {error}"
                     break
                 time.sleep(retry_wait_s * 2 ** (attempts - 1))
+                continue
+            if is_valid_download(path):
+                status = DOWNLOADED_STATUS
+            else:
+                status = f"{INVALID_STATUS_PREFIX}: {response_preview(path)}"
+                path.unlink()
+                break
         rows.append({"record": index, STATUS_COLUMN: status, "attempts": attempts,
                      "seconds": time.perf_counter() - started,
                      "megabytes": path.stat().st_size / 1e6 if path.exists() else np.nan})
@@ -363,14 +405,14 @@ def store_eventdata_chain_outputs(records: pd.DataFrame, download_dir: Path, set
         Tuple (folder of the outputs, their file suffix, table of the records done).
 
     Raises:
-        FileNotFoundError: If some records have no downloaded file.
+        FileNotFoundError: If some records have no valid downloaded file.
         ValueError: If there are no steps.
     """
     if not steps:
         raise ValueError("A chain needs at least one step.")
-    missing = [index for index in records.index if not eventdata_path(download_dir, index).exists()]
+    missing = [index for index in records.index if not is_valid_download(eventdata_path(download_dir, index))]
     if missing:
-        raise FileNotFoundError(f"{len(missing)} records not downloaded, e.g. {missing[:5]}.")
+        raise FileNotFoundError(f"{len(missing)} records without a valid downloaded file, e.g. {missing[:5]}.")
     output_dir = step_folder(stage_dir, steps)
     suffix = step_suffix(len(steps), png_from_step)
     output_dir.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pandas as pd
 import pyasdf
@@ -15,6 +16,7 @@ from wqu.data.esm_eventdata import (
     CACHED_STATUS,
     DOWNLOADED_STATUS,
     FAILED_STATUS_PREFIX,
+    INVALID_STATUS_PREFIX,
     download_records,
     eventdata_path,
     store_eventdata_chain_outputs,
@@ -54,7 +56,8 @@ def test_download_records_retries_and_caches(tmp_path: Path, monkeypatch: pytest
         calls["count"] += 1
         if calls["count"] == 1:
             raise TimeoutError("timed out")
-        path.write_bytes(b"data")
+        with h5py.File(path, mode="w") as output:
+            output.attrs["file_format"] = "ASDF"
         return path
 
     monkeypatch.setattr(esm_eventdata, "download_file", flaky_download)
@@ -73,6 +76,19 @@ def test_download_records_reports_failure(tmp_path: Path, monkeypatch: pytest.Mo
                              retry_wait_s=0.0)
     assert table.loc[2, "status"].startswith(FAILED_STATUS_PREFIX) and table.loc[2, "attempts"] == 2
     assert not eventdata_path(tmp_path, 2).exists()
+
+
+def test_download_records_rejects_text_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def text_response(url: str, path: Path, **_: object) -> Path:
+        path.write_text("No data found for the requested record")
+        return path
+
+    eventdata_path(tmp_path, 4).write_text("left by an earlier run")
+    monkeypatch.setattr(esm_eventdata, "download_file", text_response)
+    table = download_records(_records([4]), KEY_COLUMNS, tmp_path, timeout_s=1.0, method="POST", retry_wait_s=0.0)
+    assert table.loc[4, "status"].startswith(INVALID_STATUS_PREFIX)
+    assert "No data found" in table.loc[4, "status"] and table.loc[4, "attempts"] == 1
+    assert not eventdata_path(tmp_path, 4).exists()
 
 
 def test_chain_from_downloaded_records(tmp_path: Path) -> None:
