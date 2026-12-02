@@ -52,6 +52,43 @@ def sample_records_per_label(
     return pd.concat(selections)
 
 
+
+def extend_per_label(pool_labels: pd.Series, kept: pd.Index, records_per_label: int, seed: int) -> pd.Index:
+    """Extend a selection of records to ``records_per_label`` per label, keeping every record already selected.
+
+    The records added are drawn at random, per label, from the pool records not selected yet, so that the
+    larger selection contains the smaller one (nested subsets).
+
+    Args:
+        pool_labels: Label of every pool record, indexed by record.
+        kept: Records already selected (all in the pool).
+        records_per_label: Records per label of the extended selection.
+        seed: Random seed of the draw.
+
+    Returns:
+        Records of the extended selection: the kept records in their order, then the added ones per label.
+
+    Raises:
+        ValueError: If a kept record is not in the pool, a label already has more kept records than requested,
+            or the pool has too few records of a label.
+    """
+    outside = kept.difference(pool_labels.index)
+    if len(outside):
+        raise ValueError(f"{len(outside)} selected records are not in the pool, e.g. {list(outside[:5])}.")
+    rng = np.random.default_rng(seed)
+    added = []
+    for label, records in pool_labels.groupby(pool_labels, sort=True):
+        kept_count = int(records.index.isin(kept).sum())
+        missing = records_per_label - kept_count
+        if missing < 0:
+            raise ValueError(f"Label {label}: {kept_count} records already selected, {records_per_label} requested.")
+        candidates = records.index[~records.index.isin(kept)]
+        if len(candidates) < missing:
+            raise ValueError(f"Label {label}: {len(candidates)} records left in the pool, {missing} needed.")
+        added.append(candidates[np.sort(rng.choice(len(candidates), size=missing, replace=False))])
+    return kept.append(added) if added else kept
+
+
 def undersample_per_group(records: pd.DataFrame, label_column: str, group_column: str, seed: int) -> pd.DataFrame:
     """Balance the labels inside each group by undersampling.
 
