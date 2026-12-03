@@ -35,4 +35,5 @@ venv/
 # Editors and OS
 .vscode/
 .idea/
+.DS_Storeinstance.tar.bz*
 .DS_Store
