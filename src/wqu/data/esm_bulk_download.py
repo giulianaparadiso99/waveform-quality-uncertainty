@@ -24,7 +24,7 @@ import re
 
 import pandas as pd
 
-from wqu.data.esm_eventdata import INVALID_STATUS_PREFIX, STATUS_COLUMN, record_url
+from wqu.data.esm_eventdata import INVALID_STATUS_PREFIX, STATUS_COLUMN, eventdata_url
 from wqu.data.esm_flatfile import FLATFILE_KEY_COLUMNS, KEY_COLUMN, flatfile_labels, record_keys
 
 EVENT_TIME_COLUMN = "event_time"
@@ -95,9 +95,11 @@ def download_plan(flatfile: pd.DataFrame, channels: Sequence[str] | None = None)
     Raises:
         ValueError: If two records have the same file name.
     """
-    table = flatfile.assign(**{LABEL_COLUMN: flatfile_labels(flatfile),
-                               FLATFILE_POSITION_COLUMN: range(len(flatfile)),
-                               KEY_COLUMN: record_keys(flatfile, FLATFILE_KEY_COLUMNS)})
+    # Only the columns used here, so that the wide flatfile is not copied at every step.
+    table = pd.DataFrame({**{column: flatfile[column] for column in (*FLATFILE_KEY_COLUMNS, EVENT_TIME_COLUMN)},
+                          LABEL_COLUMN: flatfile_labels(flatfile),
+                          FLATFILE_POSITION_COLUMN: range(len(flatfile)),
+                          KEY_COLUMN: record_keys(flatfile, FLATFILE_KEY_COLUMNS)})
     table = table[table[LABEL_COLUMN].notna()]
     if channels is not None:
         table = table[table[CHANNEL_COLUMN].astype("string").str.strip().isin(list(channels))]
@@ -120,7 +122,7 @@ def download_plan(flatfile: pd.DataFrame, channels: Sequence[str] | None = None)
         LABELS_AGREE_COLUMN: table[LABELS_AGREE_COLUMN],
         YEAR_COLUMN: years,
         RELATIVE_PATH_COLUMN: [f"{year}/{name}{FILE_SUFFIX}" for year, name in zip(years, names)],
-        URL_COLUMN: [record_url(row, FLATFILE_KEY_COLUMNS) for _, row in table.iterrows()],
+        URL_COLUMN: [eventdata_url(*values) for values in key_values.itertuples(index=False)],
     }).set_axis(pd.Index(names, name=RECORD_NAME))
     if not plan.index.is_unique:
         duplicated = plan.index[plan.index.duplicated()].unique()
