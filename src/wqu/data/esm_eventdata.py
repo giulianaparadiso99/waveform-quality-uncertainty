@@ -21,6 +21,7 @@ Reading the downloaded files needs ``pyasdf``.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 import http.client
 from pathlib import Path
@@ -263,16 +264,105 @@ def response_preview(path: Path) -> str:
     return text if text else "empty response"
 
 
+def download_record(url: str, path: Path, *, timeout_s: float, method: str, retries: int = DEFAULT_DOWNLOAD_RETRIES,
+                    retry_wait_s: float = DEFAULT_RETRY_WAIT_S) -> dict[str, object]:
+    """Download one record unless it already has a valid file, retrying the requests that fail.
+
+    The file is written under a temporary name and renamed when complete, so an interrupted run leaves no
+    partial file. A response that is not an HDF5 file (the service answers some requests with a text message or
+    an empty response) is deleted and reported with its first characters, without new attempts; an existing
+    file that is not HDF5 (from an earlier run) is deleted and requested again.
+
+    Args:
+        url: Event-data URL of the record.
+        path: Destination file.
+        timeout_s: Timeout of each request.
+        method: HTTP method of the service.
+        retries: Further attempts after a failed request (network errors and timeouts).
+        retry_wait_s: Wait before the first new attempt (doubled at each attempt).
+
+    Returns:
+        Outcome: status (``cached``, ``ok``, ``failed: <error>`` or ``failed: not an HDF5 file: <start of the
+        response>``), attempts, seconds and megabytes.
+
+    Raises:
+        ValueError: If ``retries`` is negative.
+    """
+    if retries < 0:
+        raise ValueError("retries must be non-negative.")
+    if path.exists() and not is_valid_download(path):
+        path.unlink()
+    started = time.perf_counter()
+    status, attempts = CACHED_STATUS, 0
+    while not path.exists():
+        attempts += 1
+        try:
+            download_file(url, path, timeout_s=timeout_s, method=method, show_progress=False)
+        except DOWNLOAD_ERRORS as error:
+            if attempts > retries:
+                status = f"{FAILED_STATUS_PREFIX}: {type(error).__name__}: {error}"
+                break
+            time.sleep(retry_wait_s * 2 ** (attempts - 1))
+            continue
+        if is_valid_download(path):
+            status = DOWNLOADED_STATUS
+        else:
+            status = f"{INVALID_STATUS_PREFIX}: {response_preview(path)}"
+            path.unlink()
+            break
+    return {STATUS_COLUMN: status, "attempts": attempts, "seconds": time.perf_counter() - started,
+            "megabytes": path.stat().st_size / 1e6 if path.exists() else np.nan}
+
+
+def download_to_paths(urls: pd.Series, paths: pd.Series, *, timeout_s: float, method: str,
+                      retries: int = DEFAULT_DOWNLOAD_RETRIES, retry_wait_s: float = DEFAULT_RETRY_WAIT_S,
+                      workers: int = 1) -> pd.DataFrame:
+    """Download many records with ``download_record``, ``workers`` requests at a time.
+
+    Args:
+        urls: Event-data URL of each record, indexed by record.
+        paths: Destination file of each record, with the same index.
+        timeout_s: Timeout of each request.
+        method: HTTP method of the service.
+        retries: Further attempts after a failed request.
+        retry_wait_s: Wait before the first new attempt (doubled at each attempt).
+        workers: Requests sent at the same time (threads).
+
+    Returns:
+        Outcome table of ``download_record``, indexed by record in the order of ``urls``.
+
+    Raises:
+        ValueError: If the indexes differ or are not unique, two records share a file, or ``workers`` is not
+            positive.
+    """
+    if not urls.index.equals(paths.index) or not urls.index.is_unique:
+        raise ValueError("urls and paths must have the same unique index.")
+    if not paths.is_unique:
+        raise ValueError("Two records share the same destination file.")
+    if workers < 1:
+        raise ValueError("workers must be positive.")
+    download = partial(download_record, timeout_s=timeout_s, method=method, retries=retries,
+                       retry_wait_s=retry_wait_s)
+    outcomes: dict[object, dict[str, object]] = {}
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as executor, \
+            tqdm(total=len(urls), desc="downloads") as progress:
+        futures = {executor.submit(download, url, Path(paths[record])): record for record, url in urls.items()}
+        for future in as_completed(futures):
+            outcome = future.result()
+            outcomes[futures[future]] = outcome
+            failed += str(outcome[STATUS_COLUMN]).startswith(FAILED_STATUS_PREFIX)
+            progress.update()
+            progress.set_postfix(failed=failed)
+    return pd.DataFrame.from_dict(outcomes, orient="index").reindex(urls.index).rename_axis("record")
+
+
 def download_records(records: pd.DataFrame, key_columns: Sequence[str], download_dir: Path, *, timeout_s: float,
                      method: str, retries: int = DEFAULT_DOWNLOAD_RETRIES,
-                     retry_wait_s: float = DEFAULT_RETRY_WAIT_S) -> pd.DataFrame:
-    """Download the records without a valid file yet, retrying the requests that fail.
+                     retry_wait_s: float = DEFAULT_RETRY_WAIT_S, workers: int = 1) -> pd.DataFrame:
+    """Download the records of a metadata table into ``download_dir/<record>.h5`` (see ``download_record``).
 
-    Every file is written under a temporary name and renamed when complete, so an interrupted run leaves no
-    partial file. A response that is not an HDF5 file (the service answers some requests with a text message)
-    is deleted and reported with its first characters, without new attempts; an existing file that is not
-    HDF5 (from an earlier run) is deleted and requested again. Running the function again requests only the
-    records without a valid file.
+    Running the function again requests only the records without a valid file.
 
     Args:
         records: Metadata rows of the records.
@@ -282,47 +372,16 @@ def download_records(records: pd.DataFrame, key_columns: Sequence[str], download
         method: HTTP method of the service.
         retries: Further attempts after a failed request (network errors and timeouts).
         retry_wait_s: Wait before the first new attempt (doubled at each attempt).
+        workers: Requests sent at the same time.
 
     Returns:
-        Table per record: status (``cached``, ``ok``, ``failed: <error>`` or ``failed: not an HDF5 file:
-        <start of the response>``), attempts, seconds and megabytes.
-
-    Raises:
-        ValueError: If ``retries`` is negative.
+        Table per record: status, attempts, seconds and megabytes (see ``download_record``).
     """
-    if retries < 0:
-        raise ValueError("retries must be non-negative.")
-    rows = []
-    progress = tqdm(records.iterrows(), total=len(records), desc="downloads")
-    for index, record in progress:
-        path = eventdata_path(download_dir, index)
-        if path.exists() and not is_valid_download(path):
-            path.unlink()
-        started = time.perf_counter()
-        status, attempts = CACHED_STATUS, 0
-        while not path.exists():
-            attempts += 1
-            try:
-                download_file(record_url(record, key_columns), path, timeout_s=timeout_s, method=method,
-                              show_progress=False)
-            except DOWNLOAD_ERRORS as error:
-                if attempts > retries:
-                    status = f"{FAILED_STATUS_PREFIX}: {type(error).__name__}: {error}"
-                    break
-                time.sleep(retry_wait_s * 2 ** (attempts - 1))
-                continue
-            if is_valid_download(path):
-                status = DOWNLOADED_STATUS
-            else:
-                status = f"{INVALID_STATUS_PREFIX}: {response_preview(path)}"
-                path.unlink()
-                break
-        rows.append({"record": index, STATUS_COLUMN: status, "attempts": attempts,
-                     "seconds": time.perf_counter() - started,
-                     "megabytes": path.stat().st_size / 1e6 if path.exists() else np.nan})
-        progress.set_postfix(failed=sum(row[STATUS_COLUMN].startswith(FAILED_STATUS_PREFIX) for row in rows))
-    return pd.DataFrame(rows).set_index("record")
-
+    urls = pd.Series({index: record_url(record, key_columns) for index, record in records.iterrows()},
+                     index=records.index, dtype=object)
+    paths = pd.Series([eventdata_path(download_dir, index) for index in records.index], index=records.index)
+    return download_to_paths(urls, paths, timeout_s=timeout_s, method=method, retries=retries,
+                             retry_wait_s=retry_wait_s, workers=workers)
 
 def eventdata_figures(path: Path, record: pd.Series, *, settings: ObspySpectrogramConfig,
                       components: Sequence[str], orientation_columns: Sequence[str]
@@ -382,14 +441,61 @@ def draw_eventdata_chain(path: Path, record: pd.Series, *, steps: tuple[ImageSte
     return row
 
 
+def store_file_chain_outputs(records: pd.DataFrame, paths: pd.Series, settings: ObspySpectrogramConfig,
+                             stage_dir: Path, components: Sequence[str], orientation_columns: Sequence[str],
+                             steps: Sequence[ImageStep], png_from_step: int | None
+                             ) -> tuple[Path, str, pd.DataFrame]:
+    """Apply a chain of image steps to the figures of downloaded files, saving only its last step (resumable).
+
+    As ``wqu.preprocessing.staged_figures.store_chain_outputs``, with the traces read from downloaded ASDF files
+    at their native sampling rate instead of the ESM25 traces.
+
+    Args:
+        records: Rows of the records, with the orientation columns.
+        paths: Downloaded file of each record, with the index of ``records``.
+        settings: Figure settings (``workers`` processes draw the figures).
+        stage_dir: Folder of the stages of these records.
+        components: Name of each component.
+        orientation_columns: Column with the orientation code of each component.
+        steps: Steps in order (at least one).
+        png_from_step: First step (from 1) saved as PNG, as in ``apply_steps``.
+
+    Returns:
+        Tuple (folder of the outputs, their file suffix, table of the records done).
+
+    Raises:
+        FileNotFoundError: If some records have no valid downloaded file.
+        ValueError: If there are no steps or a record has no path.
+    """
+    if not steps:
+        raise ValueError("A chain needs at least one step.")
+    without_path = records.index.difference(paths.index)
+    if len(without_path):
+        raise ValueError(f"{len(without_path)} records without a file path, e.g. {list(without_path[:5])}.")
+    missing = [index for index in records.index if not is_valid_download(Path(paths[index]))]
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} records without a valid downloaded file, e.g. {missing[:5]}.")
+    output_dir = step_folder(stage_dir, steps)
+    suffix = step_suffix(len(steps), png_from_step)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def batch_source(selected: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, list[Path]]]:
+        for start in range(0, len(selected), DRAWING_BATCH_RECORDS):
+            batch = selected.iloc[start:start + DRAWING_BATCH_RECORDS]
+            yield batch, [Path(paths[index]) for index in batch.index]
+
+    worker = partial(draw_eventdata_chain, steps=tuple(steps), output_dir=output_dir, suffix=suffix,
+                     settings=settings, components=tuple(components), orientation_columns=tuple(orientation_columns))
+    table = store_records(records, batch_source, worker, output_dir / CHAIN_TABLE, settings.workers,
+                          f"downloaded records, {len(steps)} steps")
+    return output_dir, suffix, table
+
+
 def store_eventdata_chain_outputs(records: pd.DataFrame, download_dir: Path, settings: ObspySpectrogramConfig,
                                   stage_dir: Path, components: Sequence[str], orientation_columns: Sequence[str],
                                   steps: Sequence[ImageStep], png_from_step: int | None
                                   ) -> tuple[Path, str, pd.DataFrame]:
-    """Apply a chain of image steps to the figures of downloaded records, saving only its last step (resumable).
-
-    As ``wqu.preprocessing.staged_figures.store_chain_outputs``, with the traces read from the downloaded files
-    at their native sampling rate instead of the ESM25 traces.
+    """``store_file_chain_outputs`` for records downloaded as ``download_dir/<record>.h5`` (``download_records``).
 
     Args:
         records: Metadata rows of downloaded records.
@@ -403,27 +509,7 @@ def store_eventdata_chain_outputs(records: pd.DataFrame, download_dir: Path, set
 
     Returns:
         Tuple (folder of the outputs, their file suffix, table of the records done).
-
-    Raises:
-        FileNotFoundError: If some records have no valid downloaded file.
-        ValueError: If there are no steps.
     """
-    if not steps:
-        raise ValueError("A chain needs at least one step.")
-    missing = [index for index in records.index if not is_valid_download(eventdata_path(download_dir, index))]
-    if missing:
-        raise FileNotFoundError(f"{len(missing)} records without a valid downloaded file, e.g. {missing[:5]}.")
-    output_dir = step_folder(stage_dir, steps)
-    suffix = step_suffix(len(steps), png_from_step)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    def batch_source(selected: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, list[Path]]]:
-        for start in range(0, len(selected), DRAWING_BATCH_RECORDS):
-            batch = selected.iloc[start:start + DRAWING_BATCH_RECORDS]
-            yield batch, [eventdata_path(download_dir, index) for index in batch.index]
-
-    worker = partial(draw_eventdata_chain, steps=tuple(steps), output_dir=output_dir, suffix=suffix,
-                     settings=settings, components=tuple(components), orientation_columns=tuple(orientation_columns))
-    table = store_records(records, batch_source, worker, output_dir / CHAIN_TABLE, settings.workers,
-                          f"downloaded records, {len(steps)} steps")
-    return output_dir, suffix, table
+    paths = pd.Series([eventdata_path(download_dir, index) for index in records.index], index=records.index)
+    return store_file_chain_outputs(records, paths, settings, stage_dir, components, orientation_columns, steps,
+                                    png_from_step)

@@ -178,6 +178,25 @@ def file_name(record: object, component: str, suffix: str) -> str:
     return f"{record}_{component}{suffix}"
 
 
+
+def lanczos_chain(settings: ObspySpectrogramConfig, lanczos_size: int = 540, image_size: int = 64
+                  ) -> tuple[ImageStep, ...]:
+    """Chain of steps of the preprocessing of Shalabi et al. as reconstructed from their thesis.
+
+    Crop of the data area of the ObsPy figure, LANCZOS resizing to ``lanczos_size`` (their saved PNG), grey levels
+    and bilinear resizing to ``image_size`` (the input of their networks).
+
+    Args:
+        settings: Figure settings (the crop box depends on the size and resolution of the figure).
+        lanczos_size: Side of the LANCZOS resizing, pixels.
+        image_size: Side of the network input, pixels.
+
+    Returns:
+        The four steps, in order.
+    """
+    return (crop(figure_data_box(settings)), resize(lanczos_size, lanczos_size, "lanczos"), grey(),
+            resize(image_size, image_size, "bilinear"))
+
 def step_folder(stage_dir: Path, steps: Sequence[ImageStep]) -> Path:
     """Folder of the outputs of a chain of steps applied to the figures.
 
