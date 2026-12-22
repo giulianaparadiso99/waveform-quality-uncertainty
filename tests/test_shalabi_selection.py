@@ -5,6 +5,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pandas as pd
+import pytest
 
 from wqu.data.esm_bulk_download import (
     CHANNEL_COLUMN,
@@ -21,6 +22,8 @@ from wqu.data.shalabi_selection import (
     downloaded_pool,
     file_channels,
     ordered_complete_selection,
+    random_order,
+    save_selection,
     selection_table,
 )
 
@@ -72,3 +75,33 @@ def test_selection_takes_the_first_complete_records_before_2024(tmp_path: Path):
     table = selection_table(selected, tmp_path)
     assert list(table.index) == [0, 2, 4]
     assert table.loc[4, PATH_COLUMN] == str(tmp_path / "2011" / "rec4.h5")
+
+
+def test_random_order_is_a_reproducible_permutation(tmp_path: Path):
+    pool = plan_and_files(tmp_path)
+    shuffled = random_order(pool, seed=3)
+    assert sorted(shuffled.index) == sorted(pool.index)
+    assert shuffled.index.equals(random_order(pool, seed=3).index)
+    assert any(not random_order(pool, seed).index.equals(pool.index) for seed in range(5))
+
+
+def test_random_selection_takes_the_first_complete_records_of_the_random_order(tmp_path: Path):
+    plan = plan_and_files(tmp_path)
+    outcomes = pd.DataFrame({STATUS_COLUMN: "ok"}, index=plan.index)
+    pool = random_order(downloaded_pool(plan, outcomes, "HN", "2024-01-01"), seed=7)
+    counts = {1: 1, 0: 1}
+    scan = complete_in_order(pool, tmp_path, counts, tmp_path / "scan.csv", block_records=1)
+    selected = ordered_complete_selection(pool, scan, counts)
+    complete = pool[pool.index.isin(["rec0", "rec2", "rec4"])]
+    expected = [complete[complete[LABEL_COLUMN] == label].index[0] for label in (1, 0)]
+    assert sorted(selected.index) == sorted(expected)
+
+
+def test_save_selection_refuses_to_replace_another_selection(tmp_path: Path):
+    plan = plan_and_files(tmp_path)
+    path = tmp_path / "selections" / "first.csv"
+    first = selection_table(plan.iloc[:2], tmp_path)
+    save_selection(first, path)
+    save_selection(first, path)
+    with pytest.raises(ValueError):
+        save_selection(selection_table(plan.iloc[2:4], tmp_path), path)

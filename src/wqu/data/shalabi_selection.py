@@ -4,7 +4,9 @@ Their training code keeps only the records with the three channels HNE, HNN and 
 dropped) and uses 22,250 records per class. Here the records are taken from the download of the whole flatfile
 (``wqu.data.esm_bulk_download``) in download order, class by class (flatfile order within each class), until the
 requested number of complete records per class is reached, optionally only for events before a given time (their
-flatfile dates from 2023).
+flatfile dates from 2023). The same functions give a random selection when the pool is first put in a random order
+(``random_order``): the first complete records of each class in that order are a random draw among the complete
+records, as the draw of their training code (``random.sample``) among the records in its folders.
 
 Whether a record is complete is read from the names of the waveforms in its ASDF file (``h5py``, without reading
 the samples), so the scan is fast; its result is cached in a table, so that a larger selection or a new run reuses
@@ -67,6 +69,19 @@ def downloaded_pool(plan: pd.DataFrame, outcomes: pd.DataFrame, channel_code: st
     return pool.sort_values(DOWNLOAD_POSITION_COLUMN)
 
 
+def random_order(pool: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Records of a pool in a random order, the same for the same seed.
+
+    Args:
+        pool: Records (``downloaded_pool``).
+        seed: Seed of the order.
+
+    Returns:
+        The rows of the pool, shuffled.
+    """
+    return pool.sample(frac=1.0, random_state=seed)
+
+
 def file_channels(path: Path) -> tuple[str, ...]:
     """Channel codes of the waveforms of the first station of an ASDF file, read from the dataset names.
 
@@ -115,10 +130,11 @@ def scan_records(pool: pd.DataFrame, waveforms_dir: Path, channels: Sequence[str
 def complete_in_order(pool: pd.DataFrame, waveforms_dir: Path, counts: Mapping[int, int], scan_path: Path,
                       channels: Sequence[str] = SHALABI_CHANNELS, block_records: int = DEFAULT_SCAN_BLOCK
                       ) -> pd.DataFrame:
-    """Scan the records of each class in order until enough of them are complete, caching the scan.
+    """Scan the records of each class in the order of the pool until enough of them are complete, caching the scan.
 
     Args:
-        pool: Records in download order (``downloaded_pool``).
+        pool: Records in the order of the scan: download order (``downloaded_pool``) or a random order
+            (``random_order``).
         waveforms_dir: Folder of the downloaded files.
         counts: Complete records needed per label.
         scan_path: CSV of the cached scan (read and extended).
@@ -152,10 +168,10 @@ def complete_in_order(pool: pd.DataFrame, waveforms_dir: Path, counts: Mapping[i
 
 
 def ordered_complete_selection(pool: pd.DataFrame, scan: pd.DataFrame, counts: Mapping[int, int]) -> pd.DataFrame:
-    """First complete records of each class in download order.
+    """First complete records of each class in the order of the pool.
 
     Args:
-        pool: Records in download order.
+        pool: Records in the order used by ``complete_in_order``.
         scan: Channel scan of the pool (``complete_in_order``).
         counts: Records per label.
 
@@ -185,3 +201,24 @@ def selection_table(selected: pd.DataFrame, waveforms_dir: Path) -> pd.DataFrame
         **{column: component for column, component in zip(ORIENTATION_COLUMNS, COMPONENTS)},
     }, index=pd.Index(selected[DOWNLOAD_POSITION_COLUMN].astype(int).to_numpy(), name=SELECTION_INDEX))
     return table
+
+
+def save_selection(selection: pd.DataFrame, path: Path) -> None:
+    """Save a selection table, or check that the saved one holds the same records.
+
+    The drawing script and the export read the saved table, so a selection is never replaced silently.
+
+    Args:
+        selection: Selection table (``selection_table``).
+        path: CSV of the selection.
+
+    Raises:
+        ValueError: If the file holds another selection.
+    """
+    if path.is_file():
+        saved = pd.read_csv(path, index_col=SELECTION_INDEX).index
+        if not saved.equals(selection.index):
+            raise ValueError(f"{path} holds another selection: delete it (and its images) to save this one.")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    selection.to_csv(path)
