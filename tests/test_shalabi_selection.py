@@ -18,12 +18,14 @@ from wqu.data.esm_eventdata import STATUS_COLUMN
 from wqu.data.shalabi_selection import (
     COMPLETE_COLUMN,
     PATH_COLUMN,
+    complete_counts,
     complete_in_order,
     downloaded_pool,
     file_channels,
     ordered_complete_selection,
     random_order,
     save_selection,
+    scan_pool,
     selection_table,
 )
 
@@ -105,3 +107,12 @@ def test_save_selection_refuses_to_replace_another_selection(tmp_path: Path):
     save_selection(first, path)
     with pytest.raises(ValueError):
         save_selection(selection_table(plan.iloc[2:4], tmp_path), path)
+
+
+def test_scan_pool_scans_every_record_and_counts_the_complete_ones(tmp_path: Path):
+    plan = plan_and_files(tmp_path)
+    scan = scan_pool(plan, tmp_path, tmp_path / "scan.csv", block_records=4)
+    assert set(scan.index) == set(plan.index)
+    assert complete_counts(plan, scan).to_dict() == {0: 2, 1: 2}
+    with pytest.raises(ValueError, match="not in the scan"):
+        complete_counts(plan, scan.drop(index="rec0"))
