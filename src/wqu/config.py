@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -846,17 +847,21 @@ def _require(mapping: Mapping[str, Any], key: str, context: str) -> Any:
 
 
 def _resolve_path(raw_path: str, project_root: Path) -> Path:
-    """Expand the user directory and resolve relative paths against the project root.
+    """Expand the user directory and make relative paths absolute against the project root.
+
+    Symbolic links are not followed: a folder of the project replaced by a link (e.g. ``data/processed`` moved to an
+    external disk) keeps its path in the project, so the folders derived from it (its parent, its siblings) stay in
+    the project too.
 
     Args:
         raw_path: Path as written in the configuration file.
         project_root: Directory used as base for relative paths.
 
     Returns:
-        Absolute path.
+        Absolute path, with ``.`` and ``..`` removed.
     """
     path = Path(raw_path).expanduser()
-    return path if path.is_absolute() else (project_root / path).resolve()
+    return path if path.is_absolute() else Path(os.path.normpath((project_root / path).absolute()))
 
 
 def _as_str_tuple(values: Any, context: str) -> tuple[str, ...]:
